@@ -46,8 +46,10 @@ $studentId = null;
 $controlUserId = null;
 $financeUserId = null;
 $teacherUserId = null;
+$studentPortalUserId = null;
 $documentTempPath = null;
 $documentFileKeys = [];
+$financeReceiptFileKeys = [];
 $academicGroupId = null;
 $roleSlug = 'smoke-' . bin2hex(random_bytes(6));
 $roleId = null;
@@ -58,10 +60,14 @@ $financeUsername = 'finance-smoke-' . bin2hex(random_bytes(6));
 $financePassword = 'Finance-' . bin2hex(random_bytes(12));
 $teacherUsername = 'teacher-smoke-' . bin2hex(random_bytes(6));
 $teacherPassword = 'Teacher-' . bin2hex(random_bytes(12));
+$studentPortalUsername = 'student-portal-smoke-' . bin2hex(random_bytes(6));
+$studentPortalPassword = 'StudentPortal-' . bin2hex(random_bytes(12));
 $studentRegistration = 'SMK-' . strtoupper(bin2hex(random_bytes(4)));
 $curl = curl_init();
 $controlCurl = null;
 $financeCurl = null;
+$teacherCurl = null;
+$studentPortalCurl = null;
 
 if ($curl === false) {
     throw new RuntimeException('No se pudo iniciar curl para la prueba HTTP.');
@@ -79,7 +85,10 @@ function requestPage(CurlHandle $curl, string $url, ?array $form = null): array
 {
     curl_setopt($curl, CURLOPT_URL, $url);
     curl_setopt($curl, CURLOPT_POST, $form !== null);
-    $multipart = $form !== null && ($form['document_file'] ?? null) instanceof CURLFile;
+    $multipart = $form !== null && (
+        ($form['document_file'] ?? null) instanceof CURLFile ||
+        ($form['receipt_pdf'] ?? null) instanceof CURLFile
+    );
     curl_setopt(
         $curl,
         CURLOPT_POSTFIELDS,
@@ -100,7 +109,7 @@ function requestPage(CurlHandle $curl, string $url, ?array $form = null): array
 
 function csrfFromPage(string $html): string
 {
-    if (!preg_match('/name="csrf"\s+value="([^"]+)"/', $html, $matches)) {
+    if (!preg_match('/name="csrf"[^>]*value="([^"]+)"/', $html, $matches)) {
         throw new RuntimeException('La vista no contiene el token CSRF esperado.');
     }
 
@@ -315,7 +324,8 @@ try {
     $accountId = (int) $financialAccount['id'];
     $financePage = requestPage($curl, $baseUrl . '/finance?account_id=' . $accountId);
     if ($financePage['status'] !== 200 ||
-        !str_contains($financePage['body'], 'Estados de cuenta y pagos') ||
+        !str_contains($financePage['body'], 'Administración de pagos y registro de alumnos') ||
+        !str_contains($financePage['body'], '2026-1 · Enero-Abril') ||
         !str_contains($financePage['body'], 'Adeudo')) {
         throw new RuntimeException('La pantalla de Finanzas no mostró la cuenta recién creada con adeudo.');
     }
@@ -342,11 +352,66 @@ try {
         ));
     }
 
+    $financePage = requestPage($curl, $baseUrl . '/finance?account_id=' . $accountId);
+    $chargeDueOn = date('Y-m-d', strtotime('+30 days'));
+    $saveFinancialCharge = requestPage($curl, $baseUrl . '/finance/save-charge', [
+        'csrf' => csrfFromPage($financePage['body']),
+        'account_id' => (string) $accountId,
+        'charge_concept' => 'Inscripción cuatrimestral ' . $studentRegistration,
+        'base_amount' => '1000.00',
+        'discount_amount' => '50.00',
+        'due_on' => $chargeDueOn,
+    ]);
+    $findFinancialCharge = $pdo->prepare(
+        'SELECT id, concept, base_amount, discount_amount, due_on
+         FROM ceptri_financial_charges WHERE account_id = :account_id'
+    );
+    $findFinancialCharge->execute(['account_id' => $accountId]);
+    $financialCharge = $findFinancialCharge->fetch(PDO::FETCH_ASSOC);
+    if ($saveFinancialCharge['status'] !== 200 || !$financialCharge ||
+        (float) $financialCharge['base_amount'] !== 1000.0 ||
+        (float) $financialCharge['discount_amount'] !== 50.0 ||
+        $financialCharge['due_on'] !== $chargeDueOn) {
+        preg_match('/<div class="flash[^"]*"[^>]*>(.*?)<\/div>/s', $saveFinancialCharge['body'], $chargeFlash);
+        $chargeError = isset($chargeFlash[1])
+            ? trim(html_entity_decode(strip_tags($chargeFlash[1]), ENT_QUOTES | ENT_HTML5, 'UTF-8'))
+            : 'sin mensaje';
+        throw new RuntimeException(sprintf(
+            'No se pudo guardar el concepto, descuento y vencimiento (HTTP %d, URL %s; mensaje %s; datos %s).',
+            $saveFinancialCharge['status'],
+            $saveFinancialCharge['url'],
+            $chargeError,
+            json_encode($financialCharge, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: 'sin fila'
+        ));
+    }
+    $chargeId = (int) $financialCharge['id'];
+    $checkFinancialAccount->execute(['id' => $accountId]);
+    $accountAfterCharge = $checkFinancialAccount->fetch(PDO::FETCH_ASSOC);
+    if (!$accountAfterCharge || (float) $accountAfterCharge['amount_due'] !== 950.0) {
+        throw new RuntimeException('El saldo de la cuenta no se sincronizó con el monto neto del concepto.');
+    }
+    $financeSearch = requestPage(
+        $curl,
+        $baseUrl . '/finance?' . http_build_query(['q' => $financialCharge['concept'], 'period' => '2026-1'])
+    );
+    if ($financeSearch['status'] !== 200 ||
+        !str_contains($financeSearch['body'], $studentRegistration) ||
+        !str_contains($financeSearch['body'], '2026-1 · Enero-Abril')) {
+        throw new RuntimeException('La búsqueda por concepto y el filtro cuatrimestral no localizaron la cuenta.');
+    }
+
+    $documentTempPath = tempnam(sys_get_temp_dir(), 'ceptri-document-smoke-');
+    if ($documentTempPath === false ||
+        file_put_contents($documentTempPath, "%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n") === false) {
+        throw new RuntimeException('No se pudo crear el PDF temporal de prueba.');
+    }
+
     $paymentFolio = 'SMK-' . strtoupper(bin2hex(random_bytes(5)));
     $financePage = requestPage($curl, $baseUrl . '/finance?account_id=' . $accountId);
     $registerPayment = requestPage($curl, $baseUrl . '/finance/register-payment', [
         'csrf' => csrfFromPage($financePage['body']),
         'account_id' => (string) $accountId,
+        'charge_id' => (string) $chargeId,
         'folio' => $paymentFolio,
         'concept' => 'Pago parcial de prueba',
         'amount' => '250.00',
@@ -354,17 +419,27 @@ try {
         'payment_method' => 'transferencia',
         'payment_reference' => 'SMOKE-REF-1',
         'notes' => 'Prueba HTTP temporal',
+        'receipt_pdf' => new CURLFile($documentTempPath, 'application/pdf', 'recibo-smoke.pdf'),
     ]);
     $findFinancialPayment = $pdo->prepare(
-        'SELECT id, amount, status FROM ceptri_financial_payments WHERE folio = :folio'
+        'SELECT id, charge_id, amount, status, receipt_file_key FROM ceptri_financial_payments WHERE folio = :folio'
     );
     $findFinancialPayment->execute(['folio' => $paymentFolio]);
     $financialPayment = $findFinancialPayment->fetch(PDO::FETCH_ASSOC);
     if ($registerPayment['status'] !== 200 || !$financialPayment ||
-        (float) $financialPayment['amount'] !== 250.0 || $financialPayment['status'] !== 'registrado') {
-        throw new RuntimeException('No se pudo registrar un pago con folio y referencia.');
+        (int) $financialPayment['charge_id'] !== $chargeId ||
+        (float) $financialPayment['amount'] !== 250.0 || $financialPayment['status'] !== 'registrado' ||
+        !preg_match('/\A[a-f0-9]{64}\.pdf\z/', (string) $financialPayment['receipt_file_key'])) {
+        throw new RuntimeException('No se pudo registrar un pago vinculado al concepto y con comprobante privado.');
     }
     $paymentId = (int) $financialPayment['id'];
+    $financeReceiptFileKeys[] = $financialPayment['receipt_file_key'];
+    $receiptDownload = requestPage($curl, $baseUrl . '/finance/receipt-file?id=' . $paymentId);
+    if ($receiptDownload['status'] !== 200 ||
+        !str_starts_with($receiptDownload['content_type'], 'application/pdf') ||
+        !str_starts_with($receiptDownload['body'], '%PDF-')) {
+        throw new RuntimeException('No se pudo descargar el comprobante PDF privado del pago.');
+    }
 
     $editPaymentPage = requestPage(
         $curl,
@@ -379,6 +454,7 @@ try {
         'csrf' => csrfFromPage($editPaymentPage['body']),
         'account_id' => (string) $accountId,
         'payment_id' => (string) $paymentId,
+        'charge_id' => (string) $chargeId,
         'folio' => $paymentFolio,
         'concept' => 'Pago corregido de prueba',
         'amount' => '200.00',
@@ -422,9 +498,10 @@ try {
     $settleAccount = requestPage($curl, $baseUrl . '/finance/register-payment', [
         'csrf' => csrfFromPage($financePage['body']),
         'account_id' => (string) $accountId,
+        'charge_id' => (string) $chargeId,
         'folio' => $settlementFolio,
         'concept' => 'Liquidación de prueba',
-        'amount' => '1000.00',
+        'amount' => '950.00',
         'paid_on' => date('Y-m-d'),
         'payment_method' => 'efectivo',
         'payment_reference' => 'SMOKE-REF-3',
@@ -440,7 +517,7 @@ try {
     $setAccountAgreement = requestPage($curl, $baseUrl . '/finance/save-account', [
         'csrf' => csrfFromPage($financePage['body']),
         'account_id' => (string) $accountId,
-        'amount_due' => '1000.00',
+        'amount_due' => '950.00',
         'status' => 'convenio',
         'status_note' => 'Convenio de prueba',
     ]);
@@ -461,11 +538,6 @@ try {
     $recordsPage = requestPage($curl, $baseUrl . '/records?student_id=' . $studentId);
     if ($recordsPage['status'] !== 200 || !str_contains($recordsPage['body'], 'Revisión de expedientes')) {
         throw new RuntimeException('La pantalla de revisión de expedientes no respondió correctamente.');
-    }
-    $documentTempPath = tempnam(sys_get_temp_dir(), 'ceptri-document-smoke-');
-    if ($documentTempPath === false ||
-        file_put_contents($documentTempPath, "%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n") === false) {
-        throw new RuntimeException('No se pudo crear el PDF temporal de prueba.');
     }
     $uploadDocument = requestPage($curl, $baseUrl . '/records/upload', [
         'csrf' => csrfFromPage($recordsPage['body']),
@@ -613,6 +685,26 @@ try {
     if ($assignTeacherResponse['status'] !== 200 || (int) $checkTeacher->fetchColumn() !== $teacherUserId ||
         !str_contains($assignTeacherResponse['body'], 'Docente temporal de prueba')) {
         throw new RuntimeException('No se pudo asignar el docente activo a la materia del grupo.');
+    }
+    $groupPage = requestPage($curl, $baseUrl . '/academic?period=2026-1&group_id=' . $academicGroupId);
+    $saveSchedule = requestPage($curl, $baseUrl . '/academic/save-schedule', [
+        'csrf' => csrfFromPage($groupPage['body']),
+        'group_id' => (string) $academicGroupId,
+        'group_subject_id' => (string) $groupSubjectId,
+        'period_key' => '2026-1',
+        'day_of_week' => '1',
+        'start_time' => '08:00',
+        'end_time' => '09:30',
+        'room' => 'Aula SMK',
+    ]);
+    $checkSchedule = $pdo->prepare(
+        'SELECT room FROM ceptri_academic_group_schedules
+         WHERE group_subject_id = :group_subject_id AND day_of_week = 1 AND start_time = "08:00:00"'
+    );
+    $checkSchedule->execute(['group_subject_id' => $groupSubjectId]);
+    if ($saveSchedule['status'] !== 200 || $checkSchedule->fetchColumn() !== 'Aula SMK' ||
+        !str_contains($saveSchedule['body'], 'Horario semanal')) {
+        throw new RuntimeException('No se pudo registrar el horario semanal de la materia.');
     }
 
     $findAcademicEnrollment = $pdo->prepare(
@@ -863,6 +955,300 @@ try {
         throw new RuntimeException('Una sesión de Control Escolar no regresó a grupos y asignaciones al abrir /auth.');
     }
 
+    $restoreTeacherAssignment = $pdo->prepare(
+        'INSERT INTO ceptri_academic_teacher_assignments (group_subject_id, teacher_user_id, assigned_by)
+         VALUES (:group_subject_id, :teacher_id, :assigned_by)'
+    );
+    $restoreTeacherAssignment->execute([
+        'group_subject_id' => $groupSubjectId,
+        'teacher_id' => $teacherUserId,
+        'assigned_by' => $userId,
+    ]);
+    $restoreStudentSubject = $pdo->prepare(
+        'INSERT INTO ceptri_academic_student_subjects (enrollment_id, group_subject_id, created_by)
+         VALUES (:enrollment_id, :group_subject_id, :created_by)'
+    );
+    $restoreStudentSubject->execute([
+        'enrollment_id' => $academicEnrollmentId,
+        'group_subject_id' => $groupSubjectId,
+        'created_by' => $userId,
+    ]);
+
+    $teacherCurl = curl_init();
+    if ($teacherCurl === false) {
+        throw new RuntimeException('No se pudo iniciar la sesión HTTP de prueba para Docencia.');
+    }
+    curl_setopt_array($teacherCurl, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_COOKIEFILE => '',
+        CURLOPT_TIMEOUT => 10,
+        CURLOPT_USERAGENT => 'CEPTRI local teacher smoke test',
+    ]);
+    $teacherLoginPage = requestPage($teacherCurl, $baseUrl . '/auth');
+    $teacherLogin = requestPage($teacherCurl, $baseUrl . '/auth/login', [
+        'csrf' => csrfFromPage($teacherLoginPage['body']),
+        'identifier' => $teacherUsername,
+        'password' => $teacherPassword,
+    ]);
+    if ($teacherLogin['status'] !== 200 || !str_ends_with($teacherLogin['url'], '/teacher')) {
+        throw new RuntimeException(sprintf(
+            'El docente no pudo iniciar sesión (HTTP %d, ruta %s): %s',
+            $teacherLogin['status'],
+            (string) parse_url($teacherLogin['url'], PHP_URL_PATH),
+            trim(preg_replace('/\s+/', ' ', strip_tags(substr($teacherLogin['body'], -500))))
+        ));
+    }
+    $teacherPage = requestPage(
+        $teacherCurl,
+        $baseUrl . '/teacher?period=2026-1&assignment_id=' . $groupSubjectId
+    );
+    if ($teacherPage['status'] !== 200 || !str_contains($teacherPage['body'], 'Aula SMK')) {
+        $assignmentDiagnostic = $pdo->prepare(
+            'SELECT COUNT(*) FROM ceptri_academic_teacher_assignments ta
+             INNER JOIN ceptri_academic_group_subjects gs ON gs.id = ta.group_subject_id
+             INNER JOIN ceptri_academic_groups g ON g.id = gs.group_id
+             WHERE ta.teacher_user_id = :teacher_id AND g.period_key = "2026-1" AND gs.id = :group_subject_id'
+        );
+        $assignmentDiagnostic->execute([
+            'teacher_id' => $teacherUserId,
+            'group_subject_id' => $groupSubjectId,
+        ]);
+        throw new RuntimeException(sprintf(
+            'El docente no pudo consultar el horario (HTTP %d, asignaciones DB %d): %s',
+            $teacherPage['status'],
+            (int) $assignmentDiagnostic->fetchColumn(),
+            trim(preg_replace('/\s+/', ' ', strip_tags(substr($teacherPage['body'], -500))))
+        ));
+    }
+    $attendanceDate = date('Y-m-d');
+    $saveAttendance = requestPage($teacherCurl, $baseUrl . '/teacher/save-attendance', [
+        'csrf' => csrfFromPage($teacherPage['body']),
+        'assignment_id' => (string) $groupSubjectId,
+        'period' => '2026-1',
+        'attendance_date' => $attendanceDate,
+        'status[' . $academicEnrollmentId . ']' => 'presente',
+        'observation[' . $academicEnrollmentId . ']' => 'Asistencia de prueba',
+    ]);
+    $checkAttendance = $pdo->prepare(
+        'SELECT status FROM ceptri_academic_attendance
+         WHERE group_subject_id = :group_subject_id AND enrollment_id = :enrollment_id AND attendance_date = :date'
+    );
+    $checkAttendance->execute([
+        'group_subject_id' => $groupSubjectId,
+        'enrollment_id' => $academicEnrollmentId,
+        'date' => $attendanceDate,
+    ]);
+    if ($saveAttendance['status'] !== 200 || $checkAttendance->fetchColumn() !== 'presente') {
+        throw new RuntimeException('El docente no pudo guardar la asistencia de su alumno asignado.');
+    }
+    $saveGrades = requestPage($teacherCurl, $baseUrl . '/teacher/save-grades', [
+        'csrf' => csrfFromPage($teacherPage['body']),
+        'assignment_id' => (string) $groupSubjectId,
+        'period' => '2026-1',
+        'grades[' . $academicEnrollmentId . '][partial_1]' => '8.00',
+        'grades[' . $academicEnrollmentId . '][partial_2]' => '9.00',
+        'grades[' . $academicEnrollmentId . '][partial_3]' => '10.00',
+    ]);
+    $checkGrades = $pdo->prepare(
+        'SELECT partial_1, partial_2, partial_3 FROM ceptri_academic_grades
+         WHERE group_subject_id = :group_subject_id AND enrollment_id = :enrollment_id'
+    );
+    $checkGrades->execute(['group_subject_id' => $groupSubjectId, 'enrollment_id' => $academicEnrollmentId]);
+    $gradeRow = $checkGrades->fetch(PDO::FETCH_ASSOC);
+    if ($saveGrades['status'] !== 200 || !$gradeRow ||
+        (float) $gradeRow['partial_1'] !== 8.0 || (float) $gradeRow['partial_2'] !== 9.0 ||
+        (float) $gradeRow['partial_3'] !== 10.0) {
+        throw new RuntimeException('El docente no pudo guardar los tres parciales de su materia.');
+    }
+    $teacherPage = requestPage($teacherCurl, $baseUrl . '/teacher?period=2026-1&assignment_id=' . $groupSubjectId);
+    $badSignature = requestPage($teacherCurl, $baseUrl . '/teacher/submit-acta', [
+        'csrf' => csrfFromPage($teacherPage['body']),
+        'assignment_id' => (string) $groupSubjectId,
+        'period' => '2026-1',
+        'signature_password' => 'incorrecta',
+    ]);
+    $checkActa = $pdo->prepare('SELECT status FROM ceptri_academic_actas WHERE group_subject_id = :id');
+    $checkActa->execute(['id' => $groupSubjectId]);
+    if ($badSignature['status'] !== 200 || $checkActa->fetchColumn() !== 'borrador') {
+        throw new RuntimeException('El sistema firmó un acta con una contraseña incorrecta.');
+    }
+    $teacherPage = requestPage($teacherCurl, $baseUrl . '/teacher?period=2026-1&assignment_id=' . $groupSubjectId);
+    $submitActa = requestPage($teacherCurl, $baseUrl . '/teacher/submit-acta', [
+        'csrf' => csrfFromPage($teacherPage['body']),
+        'assignment_id' => (string) $groupSubjectId,
+        'period' => '2026-1',
+        'signature_password' => $teacherPassword,
+    ]);
+    $checkActa->execute(['id' => $groupSubjectId]);
+    if ($submitActa['status'] !== 200 || $checkActa->fetchColumn() !== 'enviada') {
+        throw new RuntimeException('El docente no pudo firmar y enviar el acta completa.');
+    }
+    $actsPage = requestPage($controlCurl, $baseUrl . '/acts?acta_id=' . $groupSubjectId);
+    if ($actsPage['status'] !== 200 || !str_contains($actsPage['body'], 'Recepción y revisión de actas')) {
+        throw new RuntimeException('Control Escolar no pudo consultar el acta enviada.');
+    }
+    $returnActa = requestPage($controlCurl, $baseUrl . '/acts/decide', [
+        'csrf' => csrfFromPage($actsPage['body']),
+        'assignment_id' => (string) $groupSubjectId,
+        'decision' => 'rechazada',
+        'observation' => 'Revisión temporal de prueba.',
+    ]);
+    $checkActa->execute(['id' => $groupSubjectId]);
+    if ($returnActa['status'] !== 200 || $checkActa->fetchColumn() !== 'rechazada') {
+        throw new RuntimeException('Control Escolar no pudo devolver el acta con observación.');
+    }
+    $teacherPage = requestPage($teacherCurl, $baseUrl . '/teacher?period=2026-1&assignment_id=' . $groupSubjectId);
+    $resubmitActa = requestPage($teacherCurl, $baseUrl . '/teacher/submit-acta', [
+        'csrf' => csrfFromPage($teacherPage['body']),
+        'assignment_id' => (string) $groupSubjectId,
+        'period' => '2026-1',
+        'signature_password' => $teacherPassword,
+    ]);
+    $checkActa->execute(['id' => $groupSubjectId]);
+    if ($resubmitActa['status'] !== 200 || $checkActa->fetchColumn() !== 'enviada') {
+        throw new RuntimeException('El docente no pudo reenviar el acta devuelta.');
+    }
+    $actsPage = requestPage($controlCurl, $baseUrl . '/acts?acta_id=' . $groupSubjectId);
+    $approveActa = requestPage($controlCurl, $baseUrl . '/acts/decide', [
+        'csrf' => csrfFromPage($actsPage['body']),
+        'assignment_id' => (string) $groupSubjectId,
+        'decision' => 'aprobada',
+        'observation' => '',
+    ]);
+    $checkActa->execute(['id' => $groupSubjectId]);
+    if ($approveActa['status'] !== 200 || $checkActa->fetchColumn() !== 'aprobada') {
+        throw new RuntimeException('Control Escolar no pudo aprobar el acta completa.');
+    }
+    $officialActaPdf = requestPage($controlCurl, $baseUrl . '/acts/pdf?assignment_id=' . $groupSubjectId);
+    if ($officialActaPdf['status'] !== 200 ||
+        !str_starts_with($officialActaPdf['content_type'], 'application/pdf') ||
+        !str_starts_with($officialActaPdf['body'], '%PDF-')) {
+        throw new RuntimeException('No se pudo descargar el acta oficial aprobada en PDF.');
+    }
+
+    $studentRoleId = $pdo->query("SELECT id FROM bee_roles WHERE slug = 'alumno'")->fetchColumn();
+    if ($studentRoleId === false) {
+        throw new RuntimeException('No existe el rol Alumno para comprobar el portal.');
+    }
+    $insertPortalUser = $pdo->prepare(
+        'INSERT INTO bee_users (username, password, email, nombre_completo)
+         VALUES (:username, :password, :email, :name)'
+    );
+    $insertPortalUser->execute([
+        'username' => $studentPortalUsername,
+        'password' => password_hash($studentPortalPassword . $_ENV['AUTH_SALT'], PASSWORD_BCRYPT),
+        'email' => $studentPortalUsername . '@example.invalid',
+        'name' => 'Alumno temporal de prueba',
+    ]);
+    $studentPortalUserId = (int) $pdo->lastInsertId();
+    $assignPortalRole = $pdo->prepare(
+        'INSERT INTO ceptri_user_roles (user_id, role_id) VALUES (:user_id, :role_id)'
+    );
+    $assignPortalRole->execute(['user_id' => $studentPortalUserId, 'role_id' => (int) $studentRoleId]);
+    $linkPortalAccount = $pdo->prepare(
+        'INSERT INTO ceptri_student_portal_accounts (user_id, student_id, linked_by)
+         VALUES (:user_id, :student_id, :linked_by)'
+    );
+    $linkPortalAccount->execute([
+        'user_id' => $studentPortalUserId,
+        'student_id' => $studentId,
+        'linked_by' => $controlUserId,
+    ]);
+    $studentPortalCurl = curl_init();
+    if ($studentPortalCurl === false) {
+        throw new RuntimeException('No se pudo iniciar la sesión HTTP de prueba del portal del alumno.');
+    }
+    curl_setopt_array($studentPortalCurl, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_COOKIEFILE => '',
+        CURLOPT_TIMEOUT => 10,
+        CURLOPT_USERAGENT => 'CEPTRI local student portal smoke test',
+    ]);
+    $studentLoginPage = requestPage($studentPortalCurl, $baseUrl . '/auth');
+    $studentLogin = requestPage($studentPortalCurl, $baseUrl . '/auth/login', [
+        'csrf' => csrfFromPage($studentLoginPage['body']),
+        'identifier' => $studentPortalUsername,
+        'password' => $studentPortalPassword,
+    ]);
+    if ($studentLogin['status'] !== 200 || !str_ends_with($studentLogin['url'], '/portal')) {
+        throw new RuntimeException('El alumno no pudo consultar su portal, horario e inscripción vinculados.');
+    }
+    $studentPortalHome = requestPage($studentPortalCurl, $baseUrl . '/portal?period=2026-1');
+    if ($studentPortalHome['status'] !== 200 ||
+        !str_contains($studentPortalHome['body'], $studentRegistration) ||
+        !str_contains($studentPortalHome['body'], 'Aula SMK')) {
+        throw new RuntimeException('El alumno no pudo consultar su horario del cuatrimestre e inscripción vinculados.');
+    }
+    $gradesPortal = requestPage($studentPortalCurl, $baseUrl . '/portal?section=grades&period=2026-1');
+    if ($gradesPortal['status'] !== 200 || !str_contains($gradesPortal['body'], 'Calificaciones y asistencia') ||
+        !str_contains($gradesPortal['body'], '10.0')) {
+        throw new RuntimeException('El alumno no pudo consultar sus calificaciones del cuatrimestre.');
+    }
+    $profilePage = requestPage($studentPortalCurl, $baseUrl . '/portal?section=profile');
+    $saveProfile = requestPage($studentPortalCurl, $baseUrl . '/portal/save-profile', [
+        'csrf' => csrfFromPage($profilePage['body']),
+        'email' => strtolower($studentRegistration) . '-updated@example.invalid',
+        'email_confirmation' => strtolower($studentRegistration) . '-updated@example.invalid',
+        'home_phone' => '7221234567',
+        'work_phone' => '',
+        'mobile_phone' => '7227654321',
+        'address_state' => 'Estado de prueba',
+        'address_municipality' => 'Municipio de prueba',
+        'address_neighborhood' => 'Centro',
+        'address_street' => 'Calle de prueba',
+        'address_exterior' => '10',
+        'address_interior' => '',
+        'address_between_1' => '',
+        'address_between_2' => '',
+        'address_references' => 'Referencia de prueba',
+    ]);
+    $checkProfile = $pdo->prepare(
+        'SELECT s.email, profile.address_municipality
+         FROM ceptri_students s
+         LEFT JOIN ceptri_student_profiles profile ON profile.student_id = s.id
+         WHERE s.id = :student_id'
+    );
+    $checkProfile->execute(['student_id' => $studentId]);
+    $profileRow = $checkProfile->fetch(PDO::FETCH_ASSOC);
+    if ($saveProfile['status'] !== 200 || !$profileRow ||
+        $profileRow['email'] !== strtolower($studentRegistration) . '-updated@example.invalid' ||
+        $profileRow['address_municipality'] !== 'Municipio de prueba') {
+        throw new RuntimeException('El alumno no pudo actualizar sus datos de contacto y domicilio.');
+    }
+    $documentsPortal = requestPage($studentPortalCurl, $baseUrl . '/portal?section=documents');
+    $portalUpload = requestPage($studentPortalCurl, $baseUrl . '/portal/upload-document', [
+        'csrf' => csrfFromPage($documentsPortal['body']),
+        'requirement_id' => 'acta',
+        'document_file' => new CURLFile($documentTempPath, 'application/pdf', 'portal-smoke.pdf'),
+    ]);
+    $findPortalDocument = $pdo->prepare(
+        'SELECT id, file_key, status FROM ceptri_student_documents
+         WHERE student_id = :student_id AND requirement_id = "acta"
+         ORDER BY id DESC LIMIT 1'
+    );
+    $findPortalDocument->execute(['student_id' => $studentId]);
+    $portalDocument = $findPortalDocument->fetch(PDO::FETCH_ASSOC);
+    if ($portalUpload['status'] !== 200 || !$portalDocument ||
+        $portalDocument['status'] !== 'en_revision' || $portalDocument['file_key'] === '') {
+        throw new RuntimeException('El alumno no pudo cargar su documento privado para revisión.');
+    }
+    $documentFileKeys[] = $portalDocument['file_key'];
+    $portalDocumentFile = requestPage(
+        $studentPortalCurl,
+        $baseUrl . '/portal/document-file?id=' . (int) $portalDocument['id']
+    );
+    if ($portalDocumentFile['status'] !== 200 ||
+        !str_starts_with($portalDocumentFile['content_type'], 'application/pdf') ||
+        !str_starts_with($portalDocumentFile['body'], '%PDF-')) {
+        throw new RuntimeException('El alumno vinculado no pudo consultar su archivo documental privado.');
+    }
+    if (requestPage($studentPortalCurl, $baseUrl . '/finance')['status'] !== 403 ||
+        requestPage($studentPortalCurl, $baseUrl . '/acts')['status'] !== 403) {
+        throw new RuntimeException('El alumno recibió acceso a módulos ajenos a sus permisos.');
+    }
+
     $financeRoleId = $pdo->query("SELECT id FROM bee_roles WHERE slug = 'finanzas'")->fetchColumn();
     if ($financeRoleId === false) {
         throw new RuntimeException('No existe el rol Finanzas para comprobar el acceso al módulo.');
@@ -902,7 +1288,7 @@ try {
     ]);
     if ($financeLogin['status'] !== 200 ||
         !str_ends_with($financeLogin['url'], '/finance') ||
-        !str_contains($financeLogin['body'], 'Estados de cuenta y pagos') ||
+        !str_contains($financeLogin['body'], 'Administración de pagos y registro de alumnos') ||
         !str_contains($financeLogin['body'], '>Finanzas</span>')) {
         throw new RuntimeException(sprintf(
             'El rol Finanzas no recibió su espacio autorizado (HTTP %d, ruta %s).',
@@ -922,8 +1308,16 @@ try {
         throw new RuntimeException('El rol Finanzas recibió acceso a un módulo fuera de sus permisos.');
     }
 
-    echo "Pruebas HTTP OK: administración RBAC, padrón, expedientes, Finanzas cuatrimestrales, pagos auditados, PDF, grupos, docentes, materias, CSRF y permisos.\n";
+    echo "Pruebas HTTP OK: administración, padrón, expediente digital, Finanzas, portal alumno, perfil, horarios, asistencia, calificaciones, actas con firma y revisión, PDF, CSRF y permisos.\n";
 } finally {
+    $receiptStorageDirectory = dirname(__DIR__) . '/private/finance-receipts';
+    foreach (array_unique($financeReceiptFileKeys) as $fileKey) {
+        if (preg_match('/\A[a-f0-9]{64}\.pdf\z/', $fileKey) &&
+            is_file($receiptStorageDirectory . DIRECTORY_SEPARATOR . $fileKey) &&
+            !unlink($receiptStorageDirectory . DIRECTORY_SEPARATOR . $fileKey)) {
+            error_log('No se pudo limpiar el comprobante de prueba ' . $fileKey);
+        }
+    }
     if ($studentId !== null && $documentFileKeys) {
         $storageDirectory = dirname(__DIR__) . '/private/student-documents';
         foreach (array_unique($documentFileKeys) as $fileKey) {
@@ -969,11 +1363,21 @@ try {
         $deleteTeacher = $pdo->prepare('DELETE FROM bee_users WHERE id = :user_id');
         $deleteTeacher->execute(['user_id' => $teacherUserId]);
     }
+    if ($studentPortalUserId !== null) {
+        $deleteStudentPortalUser = $pdo->prepare('DELETE FROM bee_users WHERE id = :user_id');
+        $deleteStudentPortalUser->execute(['user_id' => $studentPortalUserId]);
+    }
     if ($controlCurl instanceof CurlHandle) {
         curl_close($controlCurl);
     }
     if ($financeCurl instanceof CurlHandle) {
         curl_close($financeCurl);
+    }
+    if ($teacherCurl instanceof CurlHandle) {
+        curl_close($teacherCurl);
+    }
+    if ($studentPortalCurl instanceof CurlHandle) {
+        curl_close($studentPortalCurl);
     }
     curl_close($curl);
 }

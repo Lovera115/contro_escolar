@@ -4,6 +4,12 @@ class financeController extends Controller implements ControllerInterface
 {
     private const STATUSES = ['adeudo', 'al_corriente', 'pendiente', 'convenio', 'baja'];
     private const METHODS = ['efectivo', 'transferencia', 'tarjeta', 'deposito', 'otro'];
+    private const MAX_RECEIPT_BYTES = 5242880;
+    private const MONTHS = [
+        1 => 'Enero', 2 => 'Febrero', 3 => 'Marzo', 4 => 'Abril',
+        5 => 'Mayo', 6 => 'Junio', 7 => 'Julio', 8 => 'Agosto',
+        9 => 'Septiembre', 10 => 'Octubre', 11 => 'Noviembre', 12 => 'Diciembre',
+    ];
 
     public function __construct()
     {
@@ -16,8 +22,17 @@ class financeController extends Controller implements ControllerInterface
         $pdo = Db::connect(true);
         $search = trim((string) ($_GET['q'] ?? ''));
         $period = trim((string) ($_GET['period'] ?? 'todos'));
+        $career = trim((string) ($_GET['career'] ?? 'todos'));
+        $month = trim((string) ($_GET['month'] ?? 'todos'));
+        $statusFilter = trim((string) ($_GET['status'] ?? 'todos'));
         if ($period !== 'todos' && !$this->validPeriod($period)) {
             $period = 'todos';
+        }
+        if ($month !== 'todos' && !preg_match('/\A(?:[1-9]|1[0-2])\z/', $month)) {
+            $month = 'todos';
+        }
+        if (!in_array($statusFilter, ['todos', 'al_corriente', 'adeudo', 'pendiente', 'vencido', 'baja'], true)) {
+            $statusFilter = 'todos';
         }
 
         $conditions = [];
@@ -25,27 +40,60 @@ class financeController extends Controller implements ControllerInterface
         if ($search !== '') {
             $conditions[] = '(s.matricula LIKE :matricula OR s.nombre_completo LIKE :nombre OR EXISTS (
                 SELECT 1 FROM ceptri_financial_payments fp
-                WHERE fp.account_id = a.id AND fp.folio LIKE :folio
+                WHERE fp.account_id = a.id AND (
+                    fp.folio LIKE :folio OR fp.payment_reference LIKE :reference OR fp.concept LIKE :payment_concept
+                )
+            ) OR EXISTS (
+                SELECT 1 FROM ceptri_financial_charges search_charge
+                WHERE search_charge.account_id = a.id AND search_charge.concept LIKE :charge_concept
             ))';
             $parameters['matricula'] = '%' . $search . '%';
             $parameters['nombre'] = '%' . $search . '%';
             $parameters['folio'] = '%' . $search . '%';
+            $parameters['reference'] = '%' . $search . '%';
+            $parameters['payment_concept'] = '%' . $search . '%';
+            $parameters['charge_concept'] = '%' . $search . '%';
         }
         if ($period !== 'todos') {
             $conditions[] = 'e.period_key = :period_key';
             $parameters['period_key'] = $period;
+        }
+        if ($career !== '' && $career !== 'todos') {
+            $conditions[] = 's.carrera = :career';
+            $parameters['career'] = $career;
+        }
+        if ($month !== 'todos') {
+            $conditions[] = 'EXISTS (
+                SELECT 1 FROM ceptri_financial_charges month_charge
+                WHERE month_charge.account_id = a.id AND MONTH(month_charge.due_on) = :due_month
+            )';
+            $parameters['due_month'] = (int) $month;
         }
         $where = $conditions ? 'WHERE ' . implode(' AND ', $conditions) : '';
         $accountsQuery = $pdo->prepare(
             "SELECT a.id, e.id AS enrollment_id, e.period_key, s.id AS student_id,
                     s.matricula, s.nombre_completo, s.carrera, a.amount_due, a.status,
                     a.status_note, COALESCE(pay.total_paid, 0) AS total_paid,
-                    GREATEST(a.amount_due - COALESCE(pay.total_paid, 0), 0) AS balance
+                    COALESCE(pay.payment_count, 0) AS payment_count,
+                    GREATEST(a.amount_due - COALESCE(pay.total_paid, 0), 0) AS balance,
+                    EXISTS (
+                        SELECT 1
+                        FROM ceptri_financial_charges due_charge
+                        LEFT JOIN (
+                            SELECT charge_id, SUM(amount) AS paid
+                            FROM ceptri_financial_payments
+                            WHERE status = 'registrado' AND charge_id IS NOT NULL
+                            GROUP BY charge_id
+                        ) charge_pay ON charge_pay.charge_id = due_charge.id
+                        WHERE due_charge.account_id = a.id
+                            AND due_charge.due_on < CURRENT_DATE
+                            AND due_charge.base_amount - due_charge.discount_amount > COALESCE(charge_pay.paid, 0)
+                    ) AS has_overdue_charge
              FROM ceptri_financial_accounts a
              INNER JOIN ceptri_student_enrollments e ON e.id = a.enrollment_id
              INNER JOIN ceptri_students s ON s.id = e.student_id
              LEFT JOIN (
-                 SELECT account_id, SUM(amount) AS total_paid
+                 SELECT account_id, SUM(amount) AS total_paid, COUNT(*) AS payment_count
                  FROM ceptri_financial_payments
                  WHERE status = 'registrado'
                  GROUP BY account_id
@@ -54,13 +102,26 @@ class financeController extends Controller implements ControllerInterface
              ORDER BY e.period_key DESC, s.nombre_completo"
         );
         $accountsQuery->execute($parameters);
-        $accounts = $accountsQuery->fetchAll(PDO::FETCH_ASSOC);
+        $allAccounts = $accountsQuery->fetchAll(PDO::FETCH_ASSOC);
+        $statusCounts = ['todos' => count($allAccounts), 'al_corriente' => 0, 'adeudo' => 0, 'pendiente' => 0, 'vencido' => 0, 'baja' => 0];
+        $totalBalance = 0.0;
+        foreach ($allAccounts as &$account) {
+            $account['display_status'] = $this->displayStatus($account);
+            $statusCounts[$account['display_status']]++;
+            $totalBalance += (float) $account['balance'];
+        }
+        unset($account);
+        $accounts = $statusFilter === 'todos'
+            ? $allAccounts
+            : array_values(array_filter($allAccounts, static fn(array $account): bool => $account['display_status'] === $statusFilter));
         $selectedId = filter_input(INPUT_GET, 'account_id', FILTER_VALIDATE_INT);
         if (!$selectedId && $accounts) {
             $selectedId = (int) $accounts[0]['id'];
         }
 
         $selectedAccount = null;
+        $charges = [];
+        $selectedCharge = null;
         $payments = [];
         $selectedPayment = null;
         if ($selectedId) {
@@ -68,12 +129,26 @@ class financeController extends Controller implements ControllerInterface
                 "SELECT a.id, a.enrollment_id, a.amount_due, a.status, a.status_note,
                         e.period_key, s.id AS student_id, s.matricula, s.nombre_completo,
                         s.carrera, COALESCE(pay.total_paid, 0) AS total_paid,
-                        GREATEST(a.amount_due - COALESCE(pay.total_paid, 0), 0) AS balance
+                        COALESCE(pay.payment_count, 0) AS payment_count,
+                        GREATEST(a.amount_due - COALESCE(pay.total_paid, 0), 0) AS balance,
+                        EXISTS (
+                            SELECT 1
+                            FROM ceptri_financial_charges due_charge
+                            LEFT JOIN (
+                                SELECT charge_id, SUM(amount) AS paid
+                                FROM ceptri_financial_payments
+                                WHERE status = 'registrado' AND charge_id IS NOT NULL
+                                GROUP BY charge_id
+                            ) charge_pay ON charge_pay.charge_id = due_charge.id
+                            WHERE due_charge.account_id = a.id
+                                AND due_charge.due_on < CURRENT_DATE
+                                AND due_charge.base_amount - due_charge.discount_amount > COALESCE(charge_pay.paid, 0)
+                        ) AS has_overdue_charge
                  FROM ceptri_financial_accounts a
                  INNER JOIN ceptri_student_enrollments e ON e.id = a.enrollment_id
                  INNER JOIN ceptri_students s ON s.id = e.student_id
                  LEFT JOIN (
-                     SELECT account_id, SUM(amount) AS total_paid
+                     SELECT account_id, SUM(amount) AS total_paid, COUNT(*) AS payment_count
                      FROM ceptri_financial_payments
                      WHERE status = 'registrado'
                      GROUP BY account_id
@@ -83,12 +158,42 @@ class financeController extends Controller implements ControllerInterface
             $selectedQuery->execute(['id' => $selectedId]);
             $selectedAccount = $selectedQuery->fetch(PDO::FETCH_ASSOC) ?: null;
             if ($selectedAccount) {
+                $selectedAccount['display_status'] = $this->displayStatus($selectedAccount);
+                $chargesQuery = $pdo->prepare(
+                    "SELECT charge.id, charge.concept, charge.base_amount, charge.discount_amount,
+                            charge.base_amount - charge.discount_amount AS amount_due, charge.due_on,
+                            COALESCE(paid.total_paid, 0) AS total_paid,
+                            GREATEST(charge.base_amount - charge.discount_amount - COALESCE(paid.total_paid, 0), 0) AS balance
+                     FROM ceptri_financial_charges charge
+                     LEFT JOIN (
+                        SELECT charge_id, SUM(amount) AS total_paid
+                        FROM ceptri_financial_payments
+                        WHERE status = 'registrado' AND charge_id IS NOT NULL
+                        GROUP BY charge_id
+                     ) paid ON paid.charge_id = charge.id
+                     WHERE charge.account_id = :account_id
+                     ORDER BY charge.due_on IS NULL, charge.due_on, charge.id"
+                );
+                $chargesQuery->execute(['account_id' => $selectedId]);
+                $charges = $chargesQuery->fetchAll(PDO::FETCH_ASSOC);
+                $editChargeId = filter_input(INPUT_GET, 'edit_charge', FILTER_VALIDATE_INT);
+                if ($editChargeId) {
+                    $editCharge = $pdo->prepare(
+                        'SELECT id, concept, base_amount, discount_amount, due_on
+                         FROM ceptri_financial_charges WHERE id = :id AND account_id = :account_id'
+                    );
+                    $editCharge->execute(['id' => $editChargeId, 'account_id' => $selectedId]);
+                    $selectedCharge = $editCharge->fetch(PDO::FETCH_ASSOC) ?: null;
+                }
                 $paymentsQuery = $pdo->prepare(
-                    'SELECT p.id, p.folio, p.concept, p.amount, p.paid_on, p.payment_method,
+                    'SELECT p.id, p.charge_id, p.folio, p.concept, p.amount, p.paid_on, p.payment_method,
                             p.payment_reference, p.notes, p.status, p.void_reason,
+                            p.receipt_file_key, p.receipt_original_name, p.receipt_file_size,
+                            charge.concept AS charge_concept,
                             p.created_at, creator.nombre_completo AS created_by_name,
                             editor.nombre_completo AS updated_by_name
                      FROM ceptri_financial_payments p
+                     LEFT JOIN ceptri_financial_charges charge ON charge.id = p.charge_id
                      LEFT JOIN bee_users creator ON creator.id = p.created_by
                      LEFT JOIN bee_users editor ON editor.id = p.updated_by
                      WHERE p.account_id = :account_id
@@ -114,6 +219,9 @@ class financeController extends Controller implements ControllerInterface
         $periodOptions = $pdo->query(
             'SELECT DISTINCT period_key FROM ceptri_student_enrollments ORDER BY period_key DESC'
         )->fetchAll(PDO::FETCH_COLUMN);
+        $careers = $pdo->query(
+            'SELECT DISTINCT carrera FROM ceptri_students WHERE carrera <> "" ORDER BY carrera'
+        )->fetchAll(PDO::FETCH_COLUMN);
 
         $this->setTitle('Finanzas · CEPTRI');
         $this->setView('index');
@@ -122,16 +230,26 @@ class financeController extends Controller implements ControllerInterface
             'moduleAccess' => CeptriAccess::moduleAccess($user),
             'csrfToken' => CSRF_TOKEN,
             'accounts' => $accounts,
+            'statusCounts' => $statusCounts,
+            'totalBalance' => $totalBalance,
             'selectedAccount' => $selectedAccount,
+            'charges' => $charges,
+            'selectedCharge' => $selectedCharge,
             'payments' => $payments,
             'selectedPayment' => $selectedPayment,
             'periodOptions' => $periodOptions,
             'period' => $period,
+            'career' => $career,
+            'month' => $month,
+            'statusFilter' => $statusFilter,
+            'careers' => $careers,
+            'months' => self::MONTHS,
             'search' => $search,
             'canRegisterPayments' => CeptriAccess::can($user, 'finance.payments.register'),
             'canEditPayments' => CeptriAccess::can($user, 'finance.payments.edit'),
             'canVoidPayments' => CeptriAccess::can($user, 'finance.payments.void'),
             'canExport' => CeptriAccess::can($user, 'finance.reports.export'),
+            'canManageStudents' => CeptriAccess::can($user, 'students.manage'),
             'flash' => $this->consumeFlash(),
         ]);
         $this->render();
@@ -157,6 +275,12 @@ class financeController extends Controller implements ControllerInterface
             $account = $this->lockAccount($pdo, $accountId);
             if (!$account) {
                 throw new DomainException('No se encontró la cuenta del cuatrimestre seleccionado.');
+            }
+            $chargeCount = $pdo->prepare('SELECT COUNT(*) FROM ceptri_financial_charges WHERE account_id = :account_id');
+            $chargeCount->execute(['account_id' => $accountId]);
+            if ((int) $chargeCount->fetchColumn() > 0 &&
+                $amountDue !== ($this->moneyToCents((string) $account['amount_due']) ?? 0)) {
+                throw new DomainException('Esta cuenta ya tiene conceptos detallados; modifica los conceptos para cambiar el total.');
             }
             if ($amountDue < $this->totalPaidCents($pdo, $accountId)) {
                 throw new DomainException('Los cargos no pueden quedar por debajo de los pagos vigentes ya registrados.');
@@ -198,14 +322,20 @@ class financeController extends Controller implements ControllerInterface
         Redirect::to('finance?account_id=' . $accountId);
     }
 
-    public function register_payment()
+    public function save_charge()
     {
         $this->requirePostAndCsrf();
-        $user = CeptriAccess::requirePermission('finance.payments.register');
+        $user = CeptriAccess::requirePermission('finance.payments.edit');
         $accountId = filter_input(INPUT_POST, 'account_id', FILTER_VALIDATE_INT);
-        $data = $this->paymentDataFromPost();
-        if (!$accountId || !$this->validPaymentData($data)) {
-            $this->fail('Completa correctamente folio, concepto, importe, fecha, método y referencia.', $accountId ?: null);
+        $chargeId = filter_input(INPUT_POST, 'charge_id', FILTER_VALIDATE_INT) ?: null;
+        $concept = trim((string) ($_POST['charge_concept'] ?? ''));
+        $baseCents = $this->moneyToCents(trim((string) ($_POST['base_amount'] ?? '')));
+        $discountCents = $this->moneyToCents(trim((string) ($_POST['discount_amount'] ?? '0')));
+        $dueOn = trim((string) ($_POST['due_on'] ?? ''));
+        if (!$accountId || $concept === '' || mb_strlen($concept) > 120 ||
+            !is_int($baseCents) || !is_int($discountCents) || $baseCents <= 0 ||
+            $discountCents > $baseCents || ($dueOn !== '' && !$this->validDate($dueOn))) {
+            $this->fail('Revisa concepto, monto base, descuento y fecha de vencimiento.', $accountId ?: null);
         }
 
         $pdo = Db::connect(true);
@@ -215,15 +345,114 @@ class financeController extends Controller implements ControllerInterface
             if (!$account) {
                 throw new DomainException('No se encontró la cuenta del cuatrimestre seleccionado.');
             }
+            $oldCharge = null;
+            if ($chargeId !== null) {
+                $lockCharge = $pdo->prepare(
+                    'SELECT id, concept, base_amount, discount_amount, due_on
+                     FROM ceptri_financial_charges WHERE id = :id AND account_id = :account_id FOR UPDATE'
+                );
+                $lockCharge->execute(['id' => $chargeId, 'account_id' => $accountId]);
+                $oldCharge = $lockCharge->fetch(PDO::FETCH_ASSOC);
+                if (!$oldCharge) {
+                    throw new DomainException('No se encontró el concepto de cobro seleccionado.');
+                }
+                $paidQuery = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM ceptri_financial_payments
+                     WHERE charge_id = :charge_id AND status = 'registrado'"
+                );
+                $paidQuery->execute(['charge_id' => $chargeId]);
+                $paidCents = $this->moneyToCents((string) $paidQuery->fetchColumn()) ?? 0;
+                if ($baseCents - $discountCents < $paidCents) {
+                    throw new DomainException('El monto neto del concepto no puede quedar por debajo de los pagos aplicados.');
+                }
+            }
+
+            $values = [
+                'concept' => $concept,
+                'base_amount' => $this->centsToMoney($baseCents),
+                'discount_amount' => $this->centsToMoney($discountCents),
+                'due_on' => $dueOn !== '' ? $dueOn : null,
+                'updated_by' => (int) $user['id'],
+            ];
+            if ($chargeId !== null) {
+                $save = $pdo->prepare(
+                    'UPDATE ceptri_financial_charges
+                     SET concept = :concept, base_amount = :base_amount, discount_amount = :discount_amount,
+                         due_on = :due_on, updated_by = :updated_by
+                     WHERE id = :id AND account_id = :account_id'
+                );
+                $save->execute($values + ['id' => $chargeId, 'account_id' => $accountId]);
+            } else {
+                $save = $pdo->prepare(
+                    'INSERT INTO ceptri_financial_charges
+                        (account_id, concept, base_amount, discount_amount, due_on, created_by, updated_by)
+                     VALUES (:account_id, :concept, :base_amount, :discount_amount, :due_on, :created_by, :updated_by)'
+                );
+                $save->execute($values + ['account_id' => $accountId, 'created_by' => (int) $user['id']]);
+                $chargeId = (int) $pdo->lastInsertId();
+            }
+
+            $newTotal = $this->syncAccountAmountDue($pdo, $accountId);
+            if ($newTotal < $this->totalPaidCents($pdo, $accountId)) {
+                throw new DomainException('El total de los conceptos no puede quedar por debajo de los pagos registrados.');
+            }
+            $this->recordEvent(
+                $pdo,
+                $accountId,
+                null,
+                'account_updated',
+                ['charge' => $oldCharge],
+                ['charge' => $values, 'amount_due' => $this->centsToMoney($newTotal)],
+                (int) $user['id']
+            );
+            $pdo->commit();
+        } catch (Throwable $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            if ($exception instanceof DomainException) {
+                $this->fail($exception->getMessage(), $accountId);
+            }
+            throw $exception;
+        }
+
+        $this->setFlash('success', 'El concepto del cuatrimestre quedó guardado con su descuento y vencimiento.');
+        Redirect::to('finance?account_id=' . $accountId);
+    }
+
+    public function register_payment()
+    {
+        $this->requirePostAndCsrf();
+        $user = CeptriAccess::requirePermission('finance.payments.register');
+        $accountId = filter_input(INPUT_POST, 'account_id', FILTER_VALIDATE_INT);
+        $data = $this->paymentDataFromPost();
+        if (!$accountId || !$this->validPaymentData($data)) {
+            $this->fail('Completa correctamente folio, concepto, importe, fecha, método y referencia.', $accountId ?: null);
+        }
+        $receipt = $this->storeReceiptUpload();
+
+        $pdo = Db::connect(true);
+        $pdo->beginTransaction();
+        try {
+            $account = $this->lockAccount($pdo, $accountId);
+            if (!$account) {
+                throw new DomainException('No se encontró la cuenta del cuatrimestre seleccionado.');
+            }
             $this->assertPaymentFitsBalance($pdo, $accountId, (int) $data['amount_cents'], null, $account['amount_due']);
+            $this->assertPaymentFitsCharge($pdo, $accountId, $data['charge_id'], (int) $data['amount_cents'], null);
             $insert = $pdo->prepare(
                 "INSERT INTO ceptri_financial_payments
-                    (account_id, folio, concept, amount, paid_on, payment_method, payment_reference, notes, created_by, updated_by)
+                    (account_id, charge_id, folio, concept, amount, paid_on, payment_method, payment_reference, notes,
+                     receipt_file_key, receipt_original_name, receipt_file_size, created_by, updated_by)
                  VALUES
-                    (:account_id, :folio, :concept, :amount, :paid_on, :payment_method, :payment_reference, :notes, :created_by, :updated_by)"
+                    (:account_id, :charge_id, :folio, :concept, :amount, :paid_on, :payment_method, :payment_reference,
+                     :notes, :receipt_file_key, :receipt_original_name, :receipt_file_size, :created_by, :updated_by)"
             );
             $insert->execute($this->paymentParameters($data) + [
                 'account_id' => $accountId,
+                'receipt_file_key' => $receipt['file_key'] ?? null,
+                'receipt_original_name' => $receipt['original_name'] ?? null,
+                'receipt_file_size' => $receipt['file_size'] ?? null,
                 'created_by' => (int) $user['id'],
                 'updated_by' => (int) $user['id'],
             ]);
@@ -235,6 +464,7 @@ class financeController extends Controller implements ControllerInterface
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
+            $this->removeReceiptFile($receipt['file_key'] ?? null);
             if ($exception instanceof DomainException) {
                 $this->fail($exception->getMessage(), $accountId);
             }
@@ -260,11 +490,13 @@ class financeController extends Controller implements ControllerInterface
         }
 
         $pdo = Db::connect(true);
+        $receipt = null;
         $pdo->beginTransaction();
         try {
             $account = $this->lockAccount($pdo, $accountId);
             $lockPayment = $pdo->prepare(
-                "SELECT id, folio, concept, amount, paid_on, payment_method, payment_reference, notes
+                "SELECT id, charge_id, folio, concept, amount, paid_on, payment_method, payment_reference, notes,
+                        receipt_file_key
                  FROM ceptri_financial_payments
                  WHERE id = :id AND account_id = :account_id AND status = 'registrado'
                  FOR UPDATE"
@@ -274,6 +506,13 @@ class financeController extends Controller implements ControllerInterface
             if (!$account || !$oldPayment) {
                 throw new DomainException('No se encontró un pago vigente de la cuenta seleccionada.');
             }
+            $this->assertPaymentFitsCharge(
+                $pdo,
+                $accountId,
+                $data['charge_id'],
+                (int) $data['amount_cents'],
+                $paymentId
+            );
             $this->assertPaymentFitsBalance(
                 $pdo,
                 $accountId,
@@ -281,14 +520,24 @@ class financeController extends Controller implements ControllerInterface
                 $paymentId,
                 $account['amount_due']
             );
+            $receipt = $this->storeReceiptUpload();
+            $receiptUpdate = $receipt === null ? '' :
+                ', receipt_file_key = :receipt_file_key, receipt_original_name = :receipt_original_name, receipt_file_size = :receipt_file_size';
             $update = $pdo->prepare(
                 'UPDATE ceptri_financial_payments
-                 SET folio = :folio, concept = :concept, amount = :amount, paid_on = :paid_on,
+                 SET charge_id = :charge_id, folio = :folio, concept = :concept, amount = :amount, paid_on = :paid_on,
                      payment_method = :payment_method, payment_reference = :payment_reference,
-                     notes = :notes, updated_by = :updated_by
+                     notes = :notes' . $receiptUpdate . ', updated_by = :updated_by
                  WHERE id = :id AND account_id = :account_id'
             );
+            $receiptParameters = $receipt === null ? [] : [
+                'receipt_file_key' => $receipt['file_key'],
+                'receipt_original_name' => $receipt['original_name'],
+                'receipt_file_size' => $receipt['file_size'],
+            ];
             $update->execute($this->paymentParameters($data) + [
+                'charge_id' => $data['charge_id'],
+            ] + $receiptParameters + [
                 'updated_by' => (int) $user['id'],
                 'id' => $paymentId,
                 'account_id' => $accountId,
@@ -308,6 +557,7 @@ class financeController extends Controller implements ControllerInterface
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
+            $this->removeReceiptFile($receipt['file_key'] ?? null);
             if ($exception instanceof DomainException) {
                 $this->fail($exception->getMessage(), $accountId);
             }
@@ -317,8 +567,45 @@ class financeController extends Controller implements ControllerInterface
             throw $exception;
         }
 
+        if ($receipt !== null && !empty($oldPayment['receipt_file_key'])) {
+            $this->removeReceiptFile((string) $oldPayment['receipt_file_key']);
+        }
         $this->setFlash('success', 'La corrección del pago quedó guardada en la auditoría.');
         Redirect::to('finance?account_id=' . $accountId);
+    }
+
+    public function receipt_file()
+    {
+        CeptriAccess::requirePermission('finance.view');
+        $paymentId = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);
+        if (!$paymentId) {
+            http_response_code(400);
+            exit('Selecciona un comprobante válido.');
+        }
+        $query = Db::connect(true)->prepare(
+            'SELECT receipt_file_key FROM ceptri_financial_payments WHERE id = :id'
+        );
+        $query->execute(['id' => $paymentId]);
+        $fileKey = $query->fetchColumn();
+        if (!is_string($fileKey) || !preg_match('/\A[a-f0-9]{64}\.pdf\z/', $fileKey)) {
+            http_response_code(404);
+            exit('El comprobante PDF no está disponible.');
+        }
+        $directory = $this->receiptDirectory();
+        $realDirectory = realpath($directory);
+        $realPath = realpath($directory . DIRECTORY_SEPARATOR . $fileKey);
+        if ($realDirectory === false || $realPath === false ||
+            !str_starts_with($realPath, $realDirectory . DIRECTORY_SEPARATOR) || !is_file($realPath)) {
+            http_response_code(404);
+            exit('El archivo del comprobante no está disponible.');
+        }
+        header('Content-Type: application/pdf');
+        header('Content-Length: ' . filesize($realPath));
+        header('Content-Disposition: inline; filename="comprobante-' . $paymentId . '.pdf"');
+        header('X-Content-Type-Options: nosniff');
+        header('Cache-Control: private, no-store, max-age=0');
+        header("Content-Security-Policy: default-src 'none'; sandbox");
+        readfile($realPath);
     }
 
     public function void_payment()
@@ -445,7 +732,11 @@ class financeController extends Controller implements ControllerInterface
     {
         $amountText = trim((string) ($_POST['amount'] ?? ''));
         $amountCents = $this->moneyToCents($amountText);
+        $chargeIdText = trim((string) ($_POST['charge_id'] ?? ''));
+        $chargeId = $chargeIdText === '' ? null : filter_var($chargeIdText, FILTER_VALIDATE_INT);
         return [
+            'charge_id' => $chargeId === false ? null : $chargeId,
+            'charge_id_valid' => $chargeId !== false,
             'folio' => mb_strtoupper(trim((string) ($_POST['folio'] ?? ''))),
             'concept' => trim((string) ($_POST['concept'] ?? '')),
             'amount_cents' => $amountCents,
@@ -458,7 +749,8 @@ class financeController extends Controller implements ControllerInterface
 
     private function validPaymentData(array $data): bool
     {
-        return preg_match('/\A[A-Z0-9][A-Z0-9._\/-]{2,63}\z/', $data['folio']) === 1 &&
+        return $data['charge_id_valid'] &&
+            preg_match('/\A[A-Z0-9][A-Z0-9._\/-]{2,63}\z/', $data['folio']) === 1 &&
             $data['concept'] !== '' && mb_strlen($data['concept']) <= 120 &&
             is_int($data['amount_cents']) && $data['amount_cents'] > 0 &&
             $this->validDate($data['paid_on']) &&
@@ -480,6 +772,20 @@ class financeController extends Controller implements ControllerInterface
         return preg_match('/\A20[0-9]{2}-[1-3]\z/', $period) === 1;
     }
 
+    private function displayStatus(array $account): string
+    {
+        if ($account['status'] === 'baja') {
+            return 'baja';
+        }
+        if ((float) $account['balance'] <= 0) {
+            return 'al_corriente';
+        }
+        if ((int) ($account['has_overdue_charge'] ?? 0) === 1) {
+            return 'vencido';
+        }
+        return in_array($account['status'], ['pendiente', 'convenio'], true) ? 'pendiente' : 'adeudo';
+    }
+
     private function moneyToCents(string $amount): ?int
     {
         if (preg_match('/\A(?:0|[1-9][0-9]{0,9})(?:\.[0-9]{1,2})?\z/', $amount) !== 1) {
@@ -497,6 +803,7 @@ class financeController extends Controller implements ControllerInterface
     private function paymentParameters(array $data): array
     {
         return [
+            'charge_id' => $data['charge_id'],
             'folio' => $data['folio'],
             'concept' => $data['concept'],
             'amount' => $this->centsToMoney((int) $data['amount_cents']),
@@ -517,7 +824,7 @@ class financeController extends Controller implements ControllerInterface
     private function lockAccount(PDO $pdo, int $accountId): array|false
     {
         $query = $pdo->prepare(
-            'SELECT id, amount_due, status FROM ceptri_financial_accounts WHERE id = :id FOR UPDATE'
+            'SELECT id, amount_due, status, status_note FROM ceptri_financial_accounts WHERE id = :id FOR UPDATE'
         );
         $query->execute(['id' => $accountId]);
         return $query->fetch(PDO::FETCH_ASSOC);
@@ -534,6 +841,119 @@ class financeController extends Controller implements ControllerInterface
         $dueCents = $this->moneyToCents($amountDue) ?? 0;
         if ($newAmountCents > $dueCents - $paidCents) {
             throw new DomainException('El importe del pago supera el saldo pendiente del cuatrimestre.');
+        }
+    }
+
+    private function assertPaymentFitsCharge(
+        PDO $pdo,
+        int $accountId,
+        ?int $chargeId,
+        int $newAmountCents,
+        ?int $excludedPaymentId
+    ): void {
+        $chargeCount = $pdo->prepare('SELECT COUNT(*) FROM ceptri_financial_charges WHERE account_id = :account_id');
+        $chargeCount->execute(['account_id' => $accountId]);
+        if ($chargeId === null) {
+            if ((int) $chargeCount->fetchColumn() > 0) {
+                throw new DomainException('Selecciona el concepto del cuatrimestre al que corresponde el pago.');
+            }
+            return;
+        }
+        $chargeQuery = $pdo->prepare(
+            'SELECT base_amount - discount_amount
+             FROM ceptri_financial_charges WHERE id = :charge_id AND account_id = :account_id'
+        );
+        $chargeQuery->execute(['charge_id' => $chargeId, 'account_id' => $accountId]);
+        $chargeAmount = $chargeQuery->fetchColumn();
+        if ($chargeAmount === false) {
+            throw new DomainException('El concepto seleccionado no pertenece a la cuenta del cuatrimestre.');
+        }
+
+        $sql = "SELECT COALESCE(SUM(amount), 0) FROM ceptri_financial_payments
+                WHERE charge_id = :charge_id AND status = 'registrado'";
+        $parameters = ['charge_id' => $chargeId];
+        if ($excludedPaymentId !== null) {
+            $sql .= ' AND id <> :excluded_payment_id';
+            $parameters['excluded_payment_id'] = $excludedPaymentId;
+        }
+        $paidQuery = $pdo->prepare($sql);
+        $paidQuery->execute($parameters);
+        $paidCents = $this->moneyToCents((string) $paidQuery->fetchColumn()) ?? 0;
+        $dueCents = $this->moneyToCents((string) $chargeAmount) ?? 0;
+        if ($newAmountCents > $dueCents - $paidCents) {
+            throw new DomainException('El pago supera el saldo pendiente del concepto seleccionado.');
+        }
+    }
+
+    private function syncAccountAmountDue(PDO $pdo, int $accountId): int
+    {
+        $sum = $pdo->prepare(
+            'SELECT COALESCE(SUM(base_amount - discount_amount), 0)
+             FROM ceptri_financial_charges WHERE account_id = :account_id'
+        );
+        $sum->execute(['account_id' => $accountId]);
+        $amountDueCents = $this->moneyToCents((string) $sum->fetchColumn()) ?? 0;
+        $update = $pdo->prepare(
+            'UPDATE ceptri_financial_accounts SET amount_due = :amount_due WHERE id = :account_id'
+        );
+        $update->execute([
+            'amount_due' => $this->centsToMoney($amountDueCents),
+            'account_id' => $accountId,
+        ]);
+        return $amountDueCents;
+    }
+
+    private function receiptDirectory(): string
+    {
+        return dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'private' . DIRECTORY_SEPARATOR . 'finance-receipts';
+    }
+
+    private function storeReceiptUpload(): ?array
+    {
+        $upload = $_FILES['receipt_pdf'] ?? null;
+        if (!is_array($upload) || (int) ($upload['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+            return null;
+        }
+        if (($upload['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK ||
+            !isset($upload['tmp_name'], $upload['name'], $upload['size']) ||
+            !is_uploaded_file($upload['tmp_name'])) {
+            $this->fail('No se pudo recibir el comprobante PDF; vuelve a seleccionarlo.');
+        }
+        $size = (int) $upload['size'];
+        if ($size < 1 || $size > self::MAX_RECEIPT_BYTES) {
+            $this->fail('El comprobante PDF debe medir entre 1 byte y 5 MB.');
+        }
+        $extension = strtolower(pathinfo((string) $upload['name'], PATHINFO_EXTENSION));
+        $mime = (new finfo(FILEINFO_MIME_TYPE))->file($upload['tmp_name']);
+        $signature = file_get_contents($upload['tmp_name'], false, null, 0, 5);
+        if ($extension !== 'pdf' || $mime !== 'application/pdf' || $signature !== '%PDF-') {
+            $this->fail('El comprobante debe ser un archivo PDF válido.');
+        }
+
+        $directory = $this->receiptDirectory();
+        if (!is_dir($directory) && !mkdir($directory, 0700, true) && !is_dir($directory)) {
+            throw new RuntimeException('No se pudo crear el almacenamiento privado de comprobantes.');
+        }
+        $fileKey = bin2hex(random_bytes(32)) . '.pdf';
+        $destination = $directory . DIRECTORY_SEPARATOR . $fileKey;
+        if (!move_uploaded_file($upload['tmp_name'], $destination)) {
+            throw new RuntimeException('No se pudo guardar el comprobante PDF en almacenamiento privado.');
+        }
+        return [
+            'file_key' => $fileKey,
+            'original_name' => mb_substr(basename((string) $upload['name']), 0, 255),
+            'file_size' => $size,
+        ];
+    }
+
+    private function removeReceiptFile(?string $fileKey): void
+    {
+        if ($fileKey === null || !preg_match('/\A[a-f0-9]{64}\.pdf\z/', $fileKey)) {
+            return;
+        }
+        $path = $this->receiptDirectory() . DIRECTORY_SEPARATOR . $fileKey;
+        if (is_file($path) && !unlink($path)) {
+            error_log('No se pudo eliminar el comprobante PDF reemplazado: ' . $fileKey);
         }
     }
 
@@ -606,9 +1026,13 @@ class financeController extends Controller implements ControllerInterface
 
     private function historyHtml(array $student, array $history, float $totalPaid): string
     {
+        $periodNames = [1 => 'Enero-Abril', 2 => 'Mayo-Agosto', 3 => 'Septiembre-Diciembre'];
         $rows = '';
         foreach ($history as $entry) {
-            $rows .= '<tr><td>' . $this->escape((string) $entry['period_key']) . '</td><td>' .
+            $periodKey = (string) $entry['period_key'];
+            $periodNumber = (int) substr($periodKey, -1);
+            $periodLabel = $periodKey . (isset($periodNames[$periodNumber]) ? ' · ' . $periodNames[$periodNumber] : '');
+            $rows .= '<tr><td>' . $this->escape($periodLabel) . '</td><td>' .
                 $this->escape((string) ($entry['folio'] ?? '—')) . '</td><td>' .
                 $this->escape((string) ($entry['concept'] ?? '—')) . '</td><td>' .
                 $this->escape((string) ($entry['paid_on'] ?? '—')) . '</td><td>' .

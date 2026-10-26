@@ -131,6 +131,13 @@ class authController extends Controller implements ControllerInterface
         if (CeptriAccess::can($user, 'finance.view')) {
             Redirect::to('finance');
         }
+        if (CeptriAccess::can($user, 'teacher.grades.manage') ||
+            CeptriAccess::can($user, 'teacher.attendance.manage')) {
+            Redirect::to('teacher');
+        }
+        if (CeptriAccess::can($user, 'student.portal.view')) {
+            Redirect::to('portal');
+        }
         if (CeptriAccess::can($user, 'students.manage')) {
             Redirect::to('students');
         }

@@ -29,6 +29,7 @@ class adminController extends Controller implements ControllerInterface
             'canManageAcademic' => CeptriAccess::can($user, 'academic.assign'),
             'canReviewRecords' => CeptriAccess::can($user, 'records.review'),
             'canViewFinance' => CeptriAccess::can($user, 'finance.view'),
+            'canReviewActas' => CeptriAccess::can($user, 'academic.acts.review'),
             'csrfToken' => CSRF_TOKEN,
             'summary' => $summary,
         ]);
@@ -41,10 +42,13 @@ class adminController extends Controller implements ControllerInterface
         $pdo = Db::connect(true);
         $users = $pdo->query(
             'SELECT u.id, u.username, u.email, u.nombre_completo, u.activo, u.created_at,
+                    student.matricula AS student_registration,
                     r.slug AS role_slug, r.nombre AS role_name
              FROM bee_users u
              LEFT JOIN ceptri_user_roles ur ON ur.user_id = u.id
              LEFT JOIN bee_roles r ON r.id = ur.role_id
+             LEFT JOIN ceptri_student_portal_accounts student_link ON student_link.user_id = u.id
+             LEFT JOIN ceptri_students student ON student.id = student_link.student_id
              ORDER BY u.nombre_completo, u.id'
         )->fetchAll(PDO::FETCH_ASSOC);
         $roles = $pdo->query('SELECT id, nombre, slug FROM bee_roles ORDER BY id')->fetchAll(PDO::FETCH_ASSOC);
@@ -55,10 +59,12 @@ class adminController extends Controller implements ControllerInterface
         if ($selectedId) {
             $statement = $pdo->prepare(
                 'SELECT u.id, u.username, u.email, u.nombre_completo, u.activo,
-                        r.slug AS role_slug, r.nombre AS role_name
+                        r.slug AS role_slug, r.nombre AS role_name,
+                        student_link.student_id
                  FROM bee_users u
                  LEFT JOIN ceptri_user_roles ur ON ur.user_id = u.id
                  LEFT JOIN bee_roles r ON r.id = ur.role_id
+                 LEFT JOIN ceptri_student_portal_accounts student_link ON student_link.user_id = u.id
                  WHERE u.id = :id
                  LIMIT 1'
             );
@@ -83,6 +89,12 @@ class adminController extends Controller implements ControllerInterface
              WHERE slug <> 'admin-access'
              ORDER BY slug"
         )->fetchAll(PDO::FETCH_ASSOC);
+        $students = $pdo->query(
+            'SELECT s.id, s.matricula, s.nombre_completo, link.user_id
+             FROM ceptri_students s
+             LEFT JOIN ceptri_student_portal_accounts link ON link.student_id = s.id
+             ORDER BY s.nombre_completo'
+        )->fetchAll(PDO::FETCH_ASSOC);
 
         $this->setTitle('Gestión de usuarios · CEPTRI');
         $this->setView('users');
@@ -93,6 +105,7 @@ class adminController extends Controller implements ControllerInterface
             'users' => $users,
             'roles' => $roles,
             'permissions' => $permissions,
+            'students' => $students,
             'selectedUser' => $selectedUser,
             'overrides' => $overrides,
             'flash' => $this->consumeFlash(),
@@ -111,6 +124,7 @@ class adminController extends Controller implements ControllerInterface
         $email = trim((string) ($_POST['email'] ?? ''));
         $fullName = trim((string) ($_POST['nombre_completo'] ?? ''));
         $roleSlug = trim((string) ($_POST['role_slug'] ?? ''));
+        $studentId = filter_input(INPUT_POST, 'student_id', FILTER_VALIDATE_INT) ?: null;
         $password = (string) ($_POST['password'] ?? '');
         $active = isset($_POST['activo']) ? 1 : 0;
 
@@ -125,6 +139,9 @@ class adminController extends Controller implements ControllerInterface
         }
         if (!$this->roleExists($pdo, $roleSlug)) {
             $this->fail('Selecciona un rol existente.');
+        }
+        if ($roleSlug === 'alumno' && !$studentId) {
+            $this->fail('Vincula la cuenta del alumno con un expediente del padrón.');
         }
         if (!$userId && strlen($password) < 12) {
             $this->fail('La contraseña debe tener al menos 12 caracteres.');
@@ -178,6 +195,21 @@ class adminController extends Controller implements ControllerInterface
                 ($roleSlug !== 'administrador' || $active !== 1)) {
                 $this->assertAnotherActiveAdminExists($pdo, $userId);
             }
+            if ($roleSlug === 'alumno') {
+                $studentQuery = $pdo->prepare('SELECT id FROM ceptri_students WHERE id = :id');
+                $studentQuery->execute(['id' => $studentId]);
+                if ($studentQuery->fetchColumn() === false) {
+                    throw new DomainException('El expediente de alumno seleccionado no existe.');
+                }
+                $linkedUserQuery = $pdo->prepare(
+                    'SELECT user_id FROM ceptri_student_portal_accounts WHERE student_id = :student_id FOR UPDATE'
+                );
+                $linkedUserQuery->execute(['student_id' => $studentId]);
+                $linkedUserId = $linkedUserQuery->fetchColumn();
+                if ($linkedUserId !== false && (int) $linkedUserId !== (int) ($userId ?? 0)) {
+                    throw new DomainException('Ese expediente ya está vinculado a otra cuenta de portal.');
+                }
+            }
 
             if ($userId) {
                 $update = $pdo->prepare(
@@ -220,13 +252,29 @@ class adminController extends Controller implements ControllerInterface
                  ON DUPLICATE KEY UPDATE role_id = VALUES(role_id)'
             );
             $assignRole->execute(['user_id' => $userId, 'slug' => $roleSlug]);
+            if ($roleSlug === 'alumno') {
+                $linkStudent = $pdo->prepare(
+                    'INSERT INTO ceptri_student_portal_accounts (user_id, student_id, linked_by)
+                     VALUES (:user_id, :student_id, :linked_by)
+                     ON DUPLICATE KEY UPDATE student_id = VALUES(student_id), linked_by = VALUES(linked_by),
+                         linked_at = CURRENT_TIMESTAMP'
+                );
+                $linkStudent->execute([
+                    'user_id' => $userId,
+                    'student_id' => $studentId,
+                    'linked_by' => (int) ($_SESSION['user_session']['id'] ?? 0),
+                ]);
+            } else {
+                $unlinkStudent = $pdo->prepare('DELETE FROM ceptri_student_portal_accounts WHERE user_id = :user_id');
+                $unlinkStudent->execute(['user_id' => $userId]);
+            }
             $pdo->commit();
         } catch (Throwable $exception) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
             if ($exception instanceof DomainException) {
-                $this->fail($exception->getMessage(), $userId);
+                $this->fail($exception->getMessage());
             }
             if ($exception instanceof PDOException && (string) $exception->getCode() === '23000') {
                 $this->fail('Ese usuario o correo ya está registrado.', $userId);

@@ -63,7 +63,23 @@ Desde la raíz del repositorio:
 
    Esta migración requiere `APP_ENV=development` y `DB_NAME=ceptri_dev`, es idempotente y crea una cuenta con estado `adeudo` por cada inscripción existente. Las cuotas se configuran individualmente en Finanzas para cada alumno y cuatrimestre; no se fija una tarifa global. El sistema conserva folios, referencias, importes, fechas, método de pago, correcciones, anulaciones y auditoría. Solo cuentas autorizadas con `finance.view` pueden consultar; las acciones de registro, edición, anulación y exportación también verifican sus permisos específicos.
 
-9. Cuando estés listo para crear la cuenta administradora inicial, ejecuta el instalador interactivo desde la raíz. Pedirá usuario, correo, nombre y contraseña; la contraseña se escribe oculta y solo se almacena como hash:
+   Después, crea el desglose de cargos y los campos para comprobantes PDF:
+
+   ```bash
+   php backend/bin/migrate-finance-details.php
+   ```
+
+   La migración es idempotente, limitada al entorno local `ceptri_dev` y conserva las cuentas existentes como cargos iniciales. En Finanzas se pueden asignar conceptos, descuentos y vencimientos a cada inscripción cuatrimestral; los pagos se vinculan con un concepto y sus comprobantes se guardan en almacenamiento privado.
+
+9. Crea las tablas para el portal del alumno, calificaciones, asistencia, horarios y actas:
+
+   ```bash
+   php backend/bin/migrate-portals.php
+   ```
+
+   Esta migración requiere `APP_ENV=development` y `DB_NAME=ceptri_dev`. Para instalar los permisos nuevos de revisión de actas y perfil del alumno, vuelve a ejecutar `php backend/bin/install-rbac.php --schema-only`; este comando agrega permisos a los roles existentes sin eliminar sus asignaciones.
+
+10. Cuando estés listo para crear la cuenta administradora inicial, ejecuta el instalador interactivo desde la raíz. Pedirá usuario, correo, nombre y contraseña; la contraseña se escribe oculta y solo se almacena como hash:
 
    ```bash
    php backend/bin/install-rbac.php
@@ -71,16 +87,16 @@ Desde la raíz del repositorio:
 
    El instalador no reemplaza usuarios existentes. El acceso inicial se asigna al rol Administrador, que conserva acceso global desde el servidor.
 
-10. Desde `backend/`, inicia el servidor local. Los valores `-d` habilitan el máximo de carga de 5 MB para la prueba:
+11. Desde `backend/`, inicia el servidor local. Los valores `-d` habilitan el máximo de carga de 5 MB para la prueba:
 
    ```bash
    cd backend
    php -d upload_max_filesize=5M -d post_max_size=6M -S 127.0.0.1:8081 router.php
    ```
 
-11. Abre `http://127.0.0.1:8081/`.
+12. Abre `http://127.0.0.1:8081/`.
 
-12. Para probar inicio/cierre de sesión y permisos HTTP, con el servidor activo ejecuta desde la raíz:
+13. Para probar inicio/cierre de sesión y permisos HTTP, con el servidor activo ejecuta desde la raíz:
 
    ```bash
    php backend/bin/smoke-auth.php
@@ -105,13 +121,15 @@ El manifiesto de Composer excluye `verot/class.upload.php`, que Composer bloquea
 - Autenticación web de Bee, cierre de sesión y panel administrativo protegido por permisos del servidor: implementados y probados.
 - Gestión administrativa: alta y edición de usuarios, cambio de rol y estado, restablecimiento de contraseña y excepciones individuales de permisos.
 - Gestión RBAC: alta de roles y asignación de permisos por rol; el permiso global `admin-access` está protegido y no se puede conceder desde las pantallas.
-- Navegación lateral responsiva en Administración, padrón y grupos; sus enlaces se muestran según los permisos efectivos de cada cuenta.
+- Navegación lateral responsiva en los módulos migrados; sus enlaces se muestran según los permisos efectivos de cada cuenta.
 - Padrón escolar: expedientes de alumnos e inscripciones por cuatrimestre con historial, búsqueda, validación de matrícula y estados académicos; requiere `students.manage`.
 - Grupos académicos: grupos por carrera y cuatrimestre, materias impartidas, asignación de docentes activos y reinscripción de alumnos a materias; requiere `academic.assign`.
 - Reportes de grupo descargables en PDF con docentes, materias y alumnos inscritos.
 - Revisión de expedientes digitales: cinco requisitos, carga de PDF/JPG/PNG en almacenamiento privado, nuevas versiones, aprobación o rechazo con motivo y auditoría de carga/revisión; requiere `records.review`.
 - Finanzas: estado de cuenta por inscripción y cuatrimestre, adeudo inicial, cuota editable individualmente, registro de pagos con folio y referencia, edición y anulación auditadas y descarga del historial de pagos por alumno en PDF; requiere `finance.view` y permisos específicos por operación.
-- El padrón no crea todavía cuentas de acceso al portal ni importa los datos de demostración locales del sistema anterior.
+- Portal del alumno: matrícula vinculada a su cuenta, perfil de contacto y domicilio, requisitos del expediente digital con carga privada de archivos, calificaciones, asistencia, cuatrimestres y horario; cada alumno solo puede consultar sus propios datos.
+- Portal docente: grupos asignados, horarios, captura de asistencia y calificaciones, importación CSV y envío de actas firmadas.
+- Control Escolar: revisión, aprobación o devolución de actas con observación y descarga del acta oficial aprobada en PDF.
+- Las cuentas de rol Alumno requieren vínculo explícito con una matrícula desde Gestión de usuarios; el padrón no crea automáticamente cuentas de acceso.
 - Los registros financieros de la aplicación anterior son datos de demostración en JavaScript y no se importan. Los pagos nuevos se guardan en MariaDB.
 - Flujos HTTP administrativos, RBAC, CSRF, menú por permisos, inscripción duplicada, revisión documental, acceso privado, cuentas y pagos financieros, asignaciones y reportes PDF: cubiertos por `php backend/bin/smoke-auth.php`.
-- Portal del alumno y portal docente: aún no se han migrado.

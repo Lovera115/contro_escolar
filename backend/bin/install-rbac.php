@@ -81,13 +81,15 @@ try {
         'teacher.attendance.manage' => ['Registrar asistencia', 'Registrar asistencia de grupos asignados.'],
         'teacher.grades.manage' => ['Gestionar calificaciones', 'Capturar y consultar calificaciones autorizadas.'],
         'student.portal.view' => ['Consultar portal de alumno', 'Consultar información académica propia.'],
+        'student.profile.manage' => ['Actualizar datos de contacto del alumno', 'Actualizar datos de contacto y domicilio propios.'],
+        'academic.acts.review' => ['Revisar actas académicas', 'Consultar, aprobar o devolver actas enviadas por docentes.'],
     ];
     $rolePermissions = [
         'administrador' => ['admin-access', 'admin.dashboard.view'],
-        'control-escolar' => ['control-escolar.view', 'students.manage', 'academic.assign', 'records.review'],
+        'control-escolar' => ['control-escolar.view', 'students.manage', 'academic.assign', 'records.review', 'academic.acts.review'],
         'finanzas' => ['finance.view', 'finance.payments.register', 'finance.payments.edit', 'finance.payments.void', 'finance.reports.export'],
         'docente' => ['teacher.attendance.manage', 'teacher.grades.manage'],
-        'alumno' => ['student.portal.view'],
+        'alumno' => ['student.portal.view', 'student.profile.manage'],
     ];
 
     $insertRole = $pdo->prepare(

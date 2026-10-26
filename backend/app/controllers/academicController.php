@@ -56,16 +56,34 @@ class academicController extends Controller implements ControllerInterface
                 $selectedGroup['period_label'] = $this->periodLabel($selectedGroup['period_key']);
                 $subjectQuery = $pdo->prepare(
                     'SELECT gs.id AS group_subject_id, s.subject_name, u.nombre_completo AS teacher_name,
-                            u.id AS teacher_user_id
+                            u.id AS teacher_user_id, acta.status AS acta_status
                      FROM ceptri_academic_group_subjects gs
                      INNER JOIN ceptri_academic_subjects s ON s.id = gs.subject_id
                      LEFT JOIN ceptri_academic_teacher_assignments ta ON ta.group_subject_id = gs.id
                      LEFT JOIN bee_users u ON u.id = ta.teacher_user_id
+                     LEFT JOIN ceptri_academic_actas acta ON acta.group_subject_id = gs.id
                      WHERE gs.group_id = :group_id
                      ORDER BY s.subject_name'
                 );
                 $subjectQuery->execute(['group_id' => $selectedGroupId]);
                 $groupSubjects = $subjectQuery->fetchAll(PDO::FETCH_ASSOC);
+                $scheduleQuery = $pdo->prepare(
+                    'SELECT group_subject_id, day_of_week, start_time, end_time, room
+                     FROM ceptri_academic_group_schedules
+                     WHERE group_subject_id IN (
+                        SELECT id FROM ceptri_academic_group_subjects WHERE group_id = :group_id
+                     )
+                     ORDER BY day_of_week, start_time'
+                );
+                $scheduleQuery->execute(['group_id' => $selectedGroupId]);
+                $schedulesBySubject = [];
+                foreach ($scheduleQuery->fetchAll(PDO::FETCH_ASSOC) as $schedule) {
+                    $schedulesBySubject[$schedule['group_subject_id']][] = $schedule;
+                }
+                foreach ($groupSubjects as &$groupSubject) {
+                    $groupSubject['schedules'] = $schedulesBySubject[$groupSubject['group_subject_id']] ?? [];
+                }
+                unset($groupSubject);
 
                 $studentQuery = $pdo->prepare(
                     'SELECT DISTINCT e.id AS enrollment_id, s.id AS student_id, s.matricula, s.nombre_completo,
@@ -276,6 +294,102 @@ class academicController extends Controller implements ControllerInterface
         ]);
 
         $this->setFlash('success', 'El docente quedó asignado a la materia.');
+        Redirect::to('academic?period=' . rawurlencode((string) ($_POST['period_key'] ?? $this->currentPeriod())) . '&group_id=' . $groupId);
+    }
+
+    public function save_schedule()
+    {
+        $this->requirePostAndCsrf();
+        CeptriAccess::requirePermission('academic.assign');
+        $groupId = filter_input(INPUT_POST, 'group_id', FILTER_VALIDATE_INT);
+        $groupSubjectId = filter_input(INPUT_POST, 'group_subject_id', FILTER_VALIDATE_INT);
+        $day = filter_input(INPUT_POST, 'day_of_week', FILTER_VALIDATE_INT);
+        $start = trim((string) ($_POST['start_time'] ?? ''));
+        $end = trim((string) ($_POST['end_time'] ?? ''));
+        $room = trim((string) ($_POST['room'] ?? ''));
+        if (!$groupId || !$groupSubjectId || !$day || $day > 7 ||
+            !$this->validTime($start) || !$this->validTime($end) || $start >= $end ||
+            mb_strlen($room) > 80) {
+            $this->fail('Revisa día, horario y aula de la sesión.', $groupId ?: null);
+        }
+
+        $pdo = Db::connect(true);
+        $assignment = $pdo->prepare(
+            'SELECT 1 FROM ceptri_academic_group_subjects
+             WHERE id = :group_subject_id AND group_id = :group_id'
+        );
+        $assignment->execute(['group_subject_id' => $groupSubjectId, 'group_id' => $groupId]);
+        if ($assignment->fetchColumn() === false) {
+            $this->fail('La materia seleccionada no pertenece al grupo.', $groupId);
+        }
+        $teacher = $pdo->prepare(
+            'SELECT teacher_user_id FROM ceptri_academic_teacher_assignments
+             WHERE group_subject_id = :group_subject_id'
+        );
+        $teacher->execute(['group_subject_id' => $groupSubjectId]);
+        $teacherId = $teacher->fetchColumn();
+        if ($teacherId !== false) {
+            $overlap = $pdo->prepare(
+                'SELECT COUNT(*)
+                 FROM ceptri_academic_group_schedules schedule
+                 INNER JOIN ceptri_academic_teacher_assignments assignment
+                    ON assignment.group_subject_id = schedule.group_subject_id
+                 WHERE schedule.group_subject_id <> :group_subject_id
+                    AND schedule.day_of_week = :day
+                    AND schedule.start_time < :end_time AND schedule.end_time > :start_time
+                    AND assignment.teacher_user_id = :teacher_id'
+            );
+            $overlap->execute([
+                'group_subject_id' => $groupSubjectId,
+                'day' => $day,
+                'end_time' => $end,
+                'start_time' => $start,
+                'teacher_id' => (int) $teacherId,
+            ]);
+            if ((int) $overlap->fetchColumn() > 0) {
+                $this->fail('El docente ya tiene otra materia asignada en ese horario.', $groupId);
+            }
+        }
+        $save = $pdo->prepare(
+            'INSERT INTO ceptri_academic_group_schedules
+                (group_subject_id, day_of_week, start_time, end_time, room)
+             VALUES (:group_subject_id, :day, :start_time, :end_time, :room)
+             ON DUPLICATE KEY UPDATE end_time = VALUES(end_time), room = VALUES(room)'
+        );
+        $save->execute([
+            'group_subject_id' => $groupSubjectId,
+            'day' => $day,
+            'start_time' => $start,
+            'end_time' => $end,
+            'room' => $room !== '' ? $room : null,
+        ]);
+        $this->setFlash('success', 'La sesión quedó registrada en el horario del grupo.');
+        Redirect::to('academic?period=' . rawurlencode((string) ($_POST['period_key'] ?? $this->currentPeriod())) . '&group_id=' . $groupId);
+    }
+
+    public function remove_schedule()
+    {
+        $this->requirePostAndCsrf();
+        CeptriAccess::requirePermission('academic.assign');
+        $groupId = filter_input(INPUT_POST, 'group_id', FILTER_VALIDATE_INT);
+        $groupSubjectId = filter_input(INPUT_POST, 'group_subject_id', FILTER_VALIDATE_INT);
+        $day = filter_input(INPUT_POST, 'day_of_week', FILTER_VALIDATE_INT);
+        $start = trim((string) ($_POST['start_time'] ?? ''));
+        if (!$groupId || !$groupSubjectId || !$day || !$this->validTime($start)) {
+            $this->fail('La sesión seleccionada no es válida.', $groupId ?: null);
+        }
+        $remove = Db::connect(true)->prepare(
+            'DELETE FROM ceptri_academic_group_schedules
+             WHERE group_subject_id = :group_subject_id AND day_of_week = :day AND start_time = :start_time
+                AND group_subject_id IN (SELECT id FROM ceptri_academic_group_subjects WHERE group_id = :group_id)'
+        );
+        $remove->execute([
+            'group_subject_id' => $groupSubjectId,
+            'day' => $day,
+            'start_time' => $start,
+            'group_id' => $groupId,
+        ]);
+        $this->setFlash('success', 'La sesión se quitó del horario.');
         Redirect::to('academic?period=' . rawurlencode((string) ($_POST['period_key'] ?? $this->currentPeriod())) . '&group_id=' . $groupId);
     }
 
@@ -519,8 +633,14 @@ class academicController extends Controller implements ControllerInterface
         if (preg_match('/\A20[0-9]{2}-[1-3]\z/', $period) !== 1) {
             return false;
         }
+
         $year = (int) substr($period, 0, 4);
         return $year >= 2020 && $year <= (int) date('Y') + 5;
+    }
+
+    private function validTime(string $time): bool
+    {
+        return preg_match('/\A(?:[01][0-9]|2[0-3]):[0-5][0-9]\z/', $time) === 1;
     }
 
     private function requirePostAndCsrf(): void

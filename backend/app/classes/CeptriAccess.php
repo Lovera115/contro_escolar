@@ -80,6 +80,9 @@ final class CeptriAccess
             'academic' => self::can($user, 'academic.assign'),
             'records' => self::can($user, 'records.review'),
             'finance' => self::can($user, 'finance.view'),
+            'teacher' => self::can($user, 'teacher.grades.manage') || self::can($user, 'teacher.attendance.manage'),
+            'portal' => self::can($user, 'student.portal.view'),
+            'acts' => self::can($user, 'academic.acts.review'),
         ];
     }
 

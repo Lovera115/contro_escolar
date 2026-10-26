@@ -37,12 +37,14 @@
             </div>
             <div class="table-scroll">
                 <table class="admin-table">
-                    <thead><tr><th>Usuario</th><th>Rol</th><th>Estado</th><th></th></tr></thead>
+                    <thead><tr><th>Usuario</th><th>Rol / alumno vinculado</th><th>Estado</th><th></th></tr></thead>
                     <tbody>
                     <?php foreach ($d->users as $account): ?>
                         <tr>
                             <td><strong><?= htmlspecialchars($account->nombre_completo, ENT_QUOTES, 'UTF-8') ?></strong><small><?= htmlspecialchars($account->email, ENT_QUOTES, 'UTF-8') ?><br>@<?= htmlspecialchars($account->username, ENT_QUOTES, 'UTF-8') ?></small></td>
-                            <td><span class="role-badge"><?= htmlspecialchars($account->role_name ?? 'Sin rol', ENT_QUOTES, 'UTF-8') ?></span></td>
+                            <td><span class="role-badge"><?= htmlspecialchars($account->role_name ?? 'Sin rol', ENT_QUOTES, 'UTF-8') ?></span>
+                                <?php if ($account->student_registration): ?><small>Matrícula <?= htmlspecialchars($account->student_registration, ENT_QUOTES, 'UTF-8') ?></small><?php endif; ?>
+                            </td>
                             <td><span class="status-badge <?= (int) $account->activo === 1 ? 'status-active' : 'status-inactive' ?>"><?= (int) $account->activo === 1 ? 'Activo' : 'Inactivo' ?></span></td>
                             <td><a class="button button-small button-secondary" href="<?= htmlspecialchars(URL . 'admin/users?edit=' . (int) $account->id, ENT_QUOTES, 'UTF-8') ?>">Editar</a></td>
                         </tr>
@@ -71,6 +73,19 @@
                             <option value="<?= htmlspecialchars($role->slug, ENT_QUOTES, 'UTF-8') ?>" <?= ($d->selectedUser->role_slug ?? '') === $role->slug ? 'selected' : '' ?>><?= htmlspecialchars($role->nombre, ENT_QUOTES, 'UTF-8') ?></option>
                         <?php endforeach; ?>
                     </select>
+                </label>
+                <label>Expediente del alumno
+                    <select name="student_id">
+                        <option value="">Sin vínculo de alumno</option>
+                        <?php foreach ($d->students as $student): ?>
+                            <?php if ($student->user_id === null || (int) ($d->selectedUser->id ?? 0) === (int) $student->user_id): ?>
+                                <option value="<?= (int) $student->id ?>" <?= (int) ($d->selectedUser->student_id ?? 0) === (int) $student->id ? 'selected' : '' ?>>
+                                    <?= htmlspecialchars($student->matricula . ' · ' . $student->nombre_completo, ENT_QUOTES, 'UTF-8') ?>
+                                </option>
+                            <?php endif; ?>
+                        <?php endforeach; ?>
+                    </select>
+                    <small>Obligatorio para el rol Alumno; vincula el acceso con su padrón y expediente digital.</small>
                 </label>
                 <label><?= $d->selectedUser ? 'Nueva contraseña (opcional)' : 'Contraseña temporal' ?>
                     <input type="password" name="password" minlength="12" autocomplete="new-password" <?= $d->selectedUser ? '' : 'required' ?>>

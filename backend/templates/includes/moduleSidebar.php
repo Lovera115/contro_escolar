@@ -5,7 +5,7 @@ $activeModule = $d->controller === 'admin'
         'roles' => 'roles',
         default => 'admin',
     }
-    : $d->controller;
+    : ($d->controller === 'portal' ? 'portal' : $d->controller);
 $homePath = $d->moduleAccess->admin
     ? 'admin'
     : ($d->moduleAccess->academic
@@ -14,7 +14,11 @@ $homePath = $d->moduleAccess->admin
             ? 'students'
             : ($d->moduleAccess->records
                 ? 'records'
-                : 'finance')));
+                : ($d->moduleAccess->finance
+                    ? 'finance'
+                    : ($d->moduleAccess->teacher
+                        ? 'teacher'
+                        : 'portal')))));
 ?>
 <aside class="app-sidebar" aria-label="Navegación principal">
     <a class="sidebar-brand" href="<?= htmlspecialchars(URL . $homePath, ENT_QUOTES, 'UTF-8') ?>">
@@ -52,15 +56,30 @@ $homePath = $d->moduleAccess->admin
                 <span class="sidebar-link-icon" aria-hidden="true">04</span><span>Finanzas</span>
             </a>
         <?php endif; ?>
+        <?php if ($d->moduleAccess->teacher): ?>
+            <a class="sidebar-link <?= $activeModule === 'teacher' ? 'sidebar-link-active' : '' ?>" href="<?= htmlspecialchars(URL . 'teacher', ENT_QUOTES, 'UTF-8') ?>" <?= $activeModule === 'teacher' ? 'aria-current="page"' : '' ?>>
+                <span class="sidebar-link-icon" aria-hidden="true">05</span><span>Portal docente</span>
+            </a>
+        <?php endif; ?>
+        <?php if ($d->moduleAccess->portal): ?>
+            <a class="sidebar-link <?= $activeModule === 'portal' ? 'sidebar-link-active' : '' ?>" href="<?= htmlspecialchars(URL . 'portal', ENT_QUOTES, 'UTF-8') ?>" <?= $activeModule === 'portal' ? 'aria-current="page"' : '' ?>>
+                <span class="sidebar-link-icon" aria-hidden="true">06</span><span>Portal del alumno</span>
+            </a>
+        <?php endif; ?>
+        <?php if ($d->moduleAccess->acts): ?>
+            <a class="sidebar-link <?= $activeModule === 'acts' ? 'sidebar-link-active' : '' ?>" href="<?= htmlspecialchars(URL . 'acts', ENT_QUOTES, 'UTF-8') ?>" <?= $activeModule === 'acts' ? 'aria-current="page"' : '' ?>>
+                <span class="sidebar-link-icon" aria-hidden="true">07</span><span>Revisión de actas</span>
+            </a>
+        <?php endif; ?>
         <?php if ($d->moduleAccess->users): ?>
             <span class="sidebar-section-label sidebar-admin-label">ADMINISTRACIÓN</span>
             <a class="sidebar-link <?= $activeModule === 'users' ? 'sidebar-link-active' : '' ?>" href="<?= htmlspecialchars(URL . 'admin/users', ENT_QUOTES, 'UTF-8') ?>" <?= $activeModule === 'users' ? 'aria-current="page"' : '' ?>>
-                <span class="sidebar-link-icon" aria-hidden="true">05</span><span>Usuarios y cuentas</span>
+                <span class="sidebar-link-icon" aria-hidden="true">08</span><span>Usuarios y cuentas</span>
             </a>
         <?php endif; ?>
         <?php if ($d->moduleAccess->roles): ?>
             <a class="sidebar-link <?= $activeModule === 'roles' ? 'sidebar-link-active' : '' ?>" href="<?= htmlspecialchars(URL . 'admin/roles', ENT_QUOTES, 'UTF-8') ?>" <?= $activeModule === 'roles' ? 'aria-current="page"' : '' ?>>
-                <span class="sidebar-link-icon" aria-hidden="true">06</span><span>Roles y permisos</span>
+                <span class="sidebar-link-icon" aria-hidden="true">09</span><span>Roles y permisos</span>
             </a>
         <?php endif; ?>
     </nav>

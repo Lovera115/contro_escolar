@@ -6,3 +6,5 @@
 !/assets/uploads/.gitkeep
 /private/student-documents/*
 !/private/student-documents/.gitkeep
+/private/finance-receipts/*
+!/private/finance-receipts/.gitkeep

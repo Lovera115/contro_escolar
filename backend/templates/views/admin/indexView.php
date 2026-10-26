@@ -68,6 +68,13 @@
                     <span aria-hidden="true">→</span>
                 </a>
             <?php endif; ?>
+            <?php if ($d->canReviewActas): ?>
+                <a class="nav-card" href="<?= htmlspecialchars(URL . 'acts', ENT_QUOTES, 'UTF-8') ?>">
+                    <span class="nav-icon" aria-hidden="true">07</span>
+                    <span><strong>Revisión de actas</strong><small>Recibir, validar y cerrar actas académicas.</small></span>
+                    <span aria-hidden="true">→</span>
+                </a>
+            <?php endif; ?>
         </nav>
 
         <section class="notice-card">

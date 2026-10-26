@@ -134,7 +134,7 @@
             <h3>Materias y docentes</h3>
             <div class="table-scroll">
                 <table class="admin-table">
-                    <thead><tr><th>Materia</th><th>Docente asignado</th><th>Asignar o cambiar docente</th><th></th></tr></thead>
+                    <thead><tr><th>Materia</th><th>Docente asignado</th><th>Asignar o cambiar docente</th><th></th><th>Horario semanal</th></tr></thead>
                     <tbody>
                     <?php foreach ($d->groupSubjects as $subject): ?>
                         <tr>
@@ -169,10 +169,41 @@
                                     </form>
                                 <?php endif; ?>
                             </td>
+                            <td>
+                                <div class="academic-schedule-list">
+                                    <?php foreach ($subject->schedules as $schedule): ?>
+                                        <?php $dayLabels = [1 => 'Lun', 2 => 'Mar', 3 => 'Mié', 4 => 'Jue', 5 => 'Vie', 6 => 'Sáb', 7 => 'Dom']; ?>
+                                        <form method="post" action="<?= htmlspecialchars(URL . 'academic/remove-schedule', ENT_QUOTES, 'UTF-8') ?>" onsubmit="return confirm('¿Quitar esta sesión del horario?')">
+                                            <input type="hidden" name="csrf" value="<?= htmlspecialchars($d->csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                                            <input type="hidden" name="group_id" value="<?= (int) $d->selectedGroup->id ?>">
+                                            <input type="hidden" name="group_subject_id" value="<?= (int) $subject->group_subject_id ?>">
+                                            <input type="hidden" name="day_of_week" value="<?= (int) $schedule->day_of_week ?>">
+                                            <input type="hidden" name="start_time" value="<?= htmlspecialchars(substr($schedule->start_time, 0, 5), ENT_QUOTES, 'UTF-8') ?>">
+                                            <input type="hidden" name="period_key" value="<?= htmlspecialchars($d->selectedGroup->period_key, ENT_QUOTES, 'UTF-8') ?>">
+                                            <span><?= htmlspecialchars($dayLabels[(int) $schedule->day_of_week] ?? '', ENT_QUOTES, 'UTF-8') ?> <?= htmlspecialchars(substr($schedule->start_time, 0, 5) . '–' . substr($schedule->end_time, 0, 5), ENT_QUOTES, 'UTF-8') ?><?= $schedule->room ? ' · ' . htmlspecialchars($schedule->room, ENT_QUOTES, 'UTF-8') : '' ?></span>
+                                            <button class="button button-small button-secondary" type="submit" aria-label="Quitar sesión del horario">Quitar</button>
+                                        </form>
+                                    <?php endforeach; ?>
+                                </div>
+                                <form class="academic-schedule-form" method="post" action="<?= htmlspecialchars(URL . 'academic/save-schedule', ENT_QUOTES, 'UTF-8') ?>">
+                                    <input type="hidden" name="csrf" value="<?= htmlspecialchars($d->csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                                    <input type="hidden" name="group_id" value="<?= (int) $d->selectedGroup->id ?>">
+                                    <input type="hidden" name="group_subject_id" value="<?= (int) $subject->group_subject_id ?>">
+                                    <input type="hidden" name="period_key" value="<?= htmlspecialchars($d->selectedGroup->period_key, ENT_QUOTES, 'UTF-8') ?>">
+                                    <select name="day_of_week" required aria-label="Día de clase">
+                                        <option value="">Día</option>
+                                        <?php foreach ([1 => 'Lunes', 2 => 'Martes', 3 => 'Miércoles', 4 => 'Jueves', 5 => 'Viernes', 6 => 'Sábado', 7 => 'Domingo'] as $day => $label): ?><option value="<?= $day ?>"><?= htmlspecialchars($label, ENT_QUOTES, 'UTF-8') ?></option><?php endforeach; ?>
+                                    </select>
+                                    <label>De <input type="time" name="start_time" required></label>
+                                    <label>A <input type="time" name="end_time" required></label>
+                                    <input name="room" maxlength="80" placeholder="Aula" aria-label="Aula">
+                                    <button class="button button-small button-secondary" type="submit">Guardar horario</button>
+                                </form>
+                            </td>
                         </tr>
                     <?php endforeach; ?>
                     <?php if (count($d->groupSubjects) === 0): ?>
-                        <tr><td colspan="4" class="empty-state">El grupo no tiene materias configuradas.</td></tr>
+                        <tr><td colspan="5" class="empty-state">El grupo no tiene materias configuradas.</td></tr>
                     <?php endif; ?>
                     </tbody>
                 </table>
