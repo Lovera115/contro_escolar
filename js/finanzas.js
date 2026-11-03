@@ -526,8 +526,10 @@ function updateMonthlyStatusCounts(selectedPeriod, month) {
 
 // --- CÁLCULO DINÁMICO DE CUOTA REAL EN MODAL ---
 function calculateRealFees() {
-    const baseCol = parseFloat(document.getElementById('st-cuota-base-col')?.value) || 0;
-    const pct = parseFloat(document.getElementById('st-porcentaje-beca').value) || 0;
+    const baseValue = Number(document.getElementById('st-cuota-base-col')?.value);
+    const percentageValue = Number(document.getElementById('st-porcentaje-beca')?.value);
+    const baseCol = Number.isFinite(baseValue) ? Math.max(0, baseValue) : 0;
+    const pct = Number.isFinite(percentageValue) ? Math.min(100, Math.max(0, percentageValue)) : 0;
 
     const realCol = getRealFee(baseCol, pct);
 

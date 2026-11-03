@@ -24,6 +24,42 @@ class authController extends Controller implements ControllerInterface
         $this->render();
     }
 
+    public function expired()
+    {
+        $reason = (string) ($_GET['reason'] ?? '');
+        $userId = $_SESSION['user_session']['id'] ?? null;
+        if (is_numeric($userId) && Auth::validate()) {
+            $sessionHash = hash('sha256', session_id());
+            $statement = Db::connect(true)->prepare(
+                'SELECT session_hash, last_activity
+                 FROM ceptri_user_sessions
+                 WHERE user_id = :user_id
+                 LIMIT 1'
+            );
+            $statement->execute(['user_id' => (int) $userId]);
+            $activeSession = $statement->fetch(PDO::FETCH_ASSOC);
+            if ($activeSession && hash_equals((string) $activeSession['session_hash'], $sessionHash)) {
+                if (time() - (int) $activeSession['last_activity'] < CeptriAccess::SESSION_IDLE_TIMEOUT) {
+                    Redirect::to('auth');
+                }
+                $reason = 'inactive';
+                CeptriAccess::terminateCurrentSession(true);
+            } else {
+                $reason = 'other';
+                Auth::logout();
+            }
+        } elseif (!in_array($reason, ['inactive', 'other'], true)) {
+            $reason = 'inactive';
+        }
+
+        $this->setTitle('Sesión finalizada · CEPTRI');
+        $this->setView('expired');
+        $this->setData([
+            'reason' => $reason,
+        ]);
+        $this->render();
+    }
+
     public function login()
     {
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -79,6 +115,7 @@ class authController extends Controller implements ControllerInterface
             throw new RuntimeException('No se pudo renovar el identificador de sesión.');
         }
 
+        CeptriAccess::activateSession((int) $user['id']);
         unset($user['password'], $user['activo']);
         unset($_SESSION['csrf_token']);
         Auth::login((int) $user['id'], $user);
@@ -101,15 +138,15 @@ class authController extends Controller implements ControllerInterface
             return;
         }
 
-        $cookieParameters = session_get_cookie_params();
-        if (ini_get('session.use_cookies')) {
-            setcookie(session_name(), '', [
-                'expires' => time() - 42000,
-                'path' => $cookieParameters['path'],
-                'domain' => $cookieParameters['domain'],
-                'secure' => $cookieParameters['secure'],
-                'httponly' => $cookieParameters['httponly'],
-                'samesite' => $cookieParameters['samesite'] ?? 'Lax',
+        $userId = $_SESSION['user_session']['id'] ?? null;
+        if (is_numeric($userId)) {
+            $statement = Db::connect(true)->prepare(
+                'DELETE FROM ceptri_user_sessions
+                 WHERE user_id = :user_id AND session_hash = :session_hash'
+            );
+            $statement->execute([
+                'user_id' => (int) $userId,
+                'session_hash' => hash('sha256', session_id()),
             ]);
         }
 

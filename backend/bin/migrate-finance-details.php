@@ -52,6 +52,7 @@ try {
 
     $columns = [
         'charge_id' => 'BIGINT UNSIGNED NULL',
+        'movement_number' => 'VARCHAR(120) NULL',
         'receipt_file_key' => 'VARCHAR(68) NULL',
         'receipt_original_name' => 'VARCHAR(255) NULL',
         'receipt_file_size' => 'INT UNSIGNED NULL',

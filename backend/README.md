@@ -39,6 +39,14 @@ Desde la raíz del repositorio:
 
    Esta migración inicial requiere `APP_ENV=development` y es idempotente. No importa datos de los arreglos simulados de la aplicación anterior.
 
+   Para guardar la generación de cohorte en cada expediente:
+
+   ```bash
+   php backend/bin/migrate-student-generation.php
+   ```
+
+   La actualización es idempotente, se limita a `APP_ENV=development` y `DB_NAME=ceptri_dev`. La generación usa el ciclo institucional septiembre-agosto y queda sincronizada entre Control Escolar y Finanzas.
+
 6. Crea el catálogo de materias y las tablas para grupos y asignaciones:
 
    ```bash
@@ -69,7 +77,23 @@ Desde la raíz del repositorio:
    php backend/bin/migrate-finance-details.php
    ```
 
-   La migración es idempotente, limitada al entorno local `ceptri_dev` y conserva las cuentas existentes como cargos iniciales. En Finanzas se pueden asignar conceptos, descuentos y vencimientos a cada inscripción cuatrimestral; los pagos se vinculan con un concepto y sus comprobantes se guardan en almacenamiento privado.
+   La migración es idempotente, limitada al entorno local `ceptri_dev` y conserva las cuentas existentes como cargos iniciales. En Finanzas se pueden asignar conceptos, descuentos y vencimientos a cada inscripción cuatrimestral; los pagos registran folio, número de movimiento, referencia y comprobante PDF privado. El formulario envía pagos con `Accept: application/json` y recibe `movement_number`, `receipt_url` e `history_pdf_url`; el historial PDF incluye los cargos y movimientos de todos los cuatrimestres del alumno.
+
+   Para aplicar el ciclo académico septiembre-agosto y guardar el mes explícito de cada cargo y pago:
+
+   ```bash
+   php backend/bin/migrate-academic-cycles-and-payment-months.php
+   ```
+
+   Esta migración idempotente recalcula las generaciones históricas a formato `AAAA-AAAA`, conserva los meses de pago existentes usando su fecha y completa el mes de vencimiento de los cargos que lo tienen.
+
+   Para activar expiración por 20 minutos de inactividad y una sola sesión por usuario:
+
+   ```bash
+   php backend/bin/migrate-auth-sessions.php
+   ```
+
+   Esta migración es idempotente y solo se ejecuta en `APP_ENV=development` con `DB_NAME=ceptri_dev`. La validación del tiempo límite se realiza en el servidor; una nueva autenticación reemplaza el identificador activo y las otras sesiones se redirigen a la pantalla de aviso. El token CSRF permanece válido durante la sesión y se invalida al cerrar sesión o al expirar por 20 minutos de inactividad.
 
 9. Crea las tablas para el portal del alumno, calificaciones, asistencia, horarios y actas:
 
@@ -126,7 +150,7 @@ El manifiesto de Composer excluye `verot/class.upload.php`, que Composer bloquea
 - Grupos académicos: grupos por carrera y cuatrimestre, materias impartidas, asignación de docentes activos y reinscripción de alumnos a materias; requiere `academic.assign`.
 - Reportes de grupo descargables en PDF con docentes, materias y alumnos inscritos.
 - Revisión de expedientes digitales: cinco requisitos, carga de PDF/JPG/PNG en almacenamiento privado, nuevas versiones, aprobación o rechazo con motivo y auditoría de carga/revisión; requiere `records.review`.
-- Finanzas: estado de cuenta por inscripción y cuatrimestre, adeudo inicial, cuota editable individualmente, registro de pagos con folio y referencia, edición y anulación auditadas y descarga del historial de pagos por alumno en PDF; requiere `finance.view` y permisos específicos por operación.
+- Finanzas: estado de cuenta por inscripción y cuatrimestre, adeudo inicial, cuota editable individualmente, registro de pagos con folio y referencia, edición y anulación auditadas y descarga del historial de pagos por alumno en PDF; permite combinar filtros de generación, cuatrimestre, carrera, estado académico, mes y búsqueda; requiere `finance.view` y permisos específicos por operación.
 - Portal del alumno: matrícula vinculada a su cuenta, perfil de contacto y domicilio, requisitos del expediente digital con carga privada de archivos, calificaciones, asistencia, cuatrimestres y horario; cada alumno solo puede consultar sus propios datos.
 - Portal docente: grupos asignados, horarios, captura de asistencia y calificaciones, importación CSV y envío de actas firmadas.
 - Control Escolar: revisión, aprobación o devolución de actas con observación y descarga del acta oficial aprobada en PDF.

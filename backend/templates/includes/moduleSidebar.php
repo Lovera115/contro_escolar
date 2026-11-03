@@ -87,3 +87,33 @@ $homePath = $d->moduleAccess->admin
         <span>CEPTRI · Bee Framework</span>
     </div>
 </aside>
+<script>
+(() => {
+    const idleTimeout = 20 * 60 * 1000;
+    let lastActivity = <?= (int) ($_SESSION['ceptri_last_activity'] ?? time()) ?> * 1000;
+    const expiredUrl = <?= json_encode(URL . 'auth/expired?reason=inactive', JSON_UNESCAPED_SLASHES) ?>;
+    let timeoutHandle;
+    const scheduleExpiration = () => {
+        window.clearTimeout(timeoutHandle);
+        const remaining = Math.max(0, lastActivity + idleTimeout - Date.now());
+        timeoutHandle = window.setTimeout(() => window.location.replace(expiredUrl), remaining);
+    };
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = (...args) => {
+        const requestUrl = args[0] instanceof Request ? args[0].url : String(args[0]);
+        if (new URL(requestUrl, window.location.href).origin === window.location.origin) {
+            lastActivity = Date.now();
+            scheduleExpiration();
+        }
+        return originalFetch(...args);
+    };
+    document.addEventListener('submit', (event) => {
+        if (event.target instanceof HTMLFormElement &&
+            new URL(event.target.action, window.location.href).origin === window.location.origin) {
+            lastActivity = Date.now();
+            scheduleExpiration();
+        }
+    }, true);
+    scheduleExpiration();
+})();
+</script>

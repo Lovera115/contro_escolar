@@ -114,25 +114,21 @@ class Auth
    */
   public static function logout()
   {
-    $self    = new self();
-    $session =
-    [
-      'logged' => $self->logged,
-      'token'  => $self->token,
-      'id'     => $self->id,
-      'ssid'   => $self->ssid,
-      'user'   => $self->user
-    ];
-
-    /**
-     * Por seguridad
-     * se destruye todo lo contenido en
-     * la sesión actual del usuario
-     * @since 1.1.4
-     */
-    $_SESSION[$self->var] = $session;
-    unset($_SESSION[$self->var]);
-    session_destroy();
+    if (session_status() === PHP_SESSION_ACTIVE) {
+      $_SESSION = [];
+      if (ini_get('session.use_cookies')) {
+        $parameters = session_get_cookie_params();
+        setcookie(session_name(), '', [
+          'expires' => time() - 42000,
+          'path' => $parameters['path'],
+          'domain' => $parameters['domain'],
+          'secure' => $parameters['secure'],
+          'httponly' => $parameters['httponly'],
+          'samesite' => $parameters['samesite'] ?? 'Lax',
+        ]);
+      }
+      session_destroy();
+    }
 
     return true;
   }

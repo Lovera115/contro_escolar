@@ -10,7 +10,10 @@ if (!is_file($backendRoot . '/.env')) {
 
 putenv('APP_ENV=development');
 $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
-$_SERVER['HTTP_HOST'] = '127.0.0.1:8081';
+$smokeBaseUrl = rtrim((string) (getenv('SMOKE_BASE_URL') ?: 'http://127.0.0.1:8081'), '/');
+$smokeHost = (string) parse_url($smokeBaseUrl, PHP_URL_HOST);
+$smokePort = parse_url($smokeBaseUrl, PHP_URL_PORT);
+$_SERVER['HTTP_HOST'] = $smokeHost . ($smokePort === null ? '' : ':' . $smokePort);
 $_SERVER['REQUEST_URI'] = '/';
 $_SERVER['HTTPS'] = 'off';
 require_once $backendRoot . '/app/config/bee_config.php';
@@ -68,6 +71,8 @@ $controlCurl = null;
 $financeCurl = null;
 $teacherCurl = null;
 $studentPortalCurl = null;
+$sessionPrimaryCurl = null;
+$sessionCurl = null;
 
 if ($curl === false) {
     throw new RuntimeException('No se pudo iniciar curl para la prueba HTTP.');
@@ -81,10 +86,12 @@ curl_setopt_array($curl, [
     CURLOPT_USERAGENT => 'CEPTRI local auth smoke test',
 ]);
 
-function requestPage(CurlHandle $curl, string $url, ?array $form = null): array
+function requestPage(CurlHandle $curl, string $url, ?array $form = null, bool $acceptJson = false): array
 {
     curl_setopt($curl, CURLOPT_URL, $url);
     curl_setopt($curl, CURLOPT_POST, $form !== null);
+    curl_setopt($curl, CURLOPT_HTTPGET, $form === null);
+    curl_setopt($curl, CURLOPT_HTTPHEADER, $acceptJson ? ['Accept: application/json'] : []);
     $multipart = $form !== null && (
         ($form['document_file'] ?? null) instanceof CURLFile ||
         ($form['receipt_pdf'] ?? null) instanceof CURLFile
@@ -139,7 +146,7 @@ try {
     );
     $assignRole->execute(['user_id' => $userId, 'role_id' => (int) $adminRoleId]);
 
-    $baseUrl = 'http://127.0.0.1:8081';
+    $baseUrl = $smokeBaseUrl;
     $teacherRoleId = $pdo->query("SELECT id FROM bee_roles WHERE slug = 'docente'")->fetchColumn();
     if ($teacherRoleId === false) {
         throw new RuntimeException('No existe el rol Docente para probar las asignaciones.');
@@ -296,11 +303,67 @@ try {
     if ($createStudent['status'] !== 200 || !str_contains($createStudent['body'], 'Alumno temporal de prueba')) {
         throw new RuntimeException('No se pudo registrar un alumno e inscribirlo a su primer cuatrimestre.');
     }
-    $findStudent = $pdo->prepare('SELECT id FROM ceptri_students WHERE matricula = :matricula');
+    $findStudent = $pdo->prepare(
+        'SELECT id, generation_year FROM ceptri_students WHERE matricula = :matricula'
+    );
     $findStudent->execute(['matricula' => $studentRegistration]);
-    $studentId = (int) $findStudent->fetchColumn();
+    $createdStudent = $findStudent->fetch(PDO::FETCH_ASSOC);
+    $studentId = (int) ($createdStudent['id'] ?? 0);
     if ($studentId < 1) {
         throw new RuntimeException('El expediente creado no quedó persistido en la base de datos.');
+    }
+    if ((int) $createdStudent['generation_year'] !== 2025) {
+        throw new RuntimeException('La generación 2025-2026 no se guardó para una inscripción 2026-1.');
+    }
+    $studentFilterPage = requestPage(
+        $curl,
+        $baseUrl . '/students?' . http_build_query([
+            'q' => $studentRegistration,
+            'status' => 'activo',
+            'period' => '2026-1',
+            'generation' => '2025-2026',
+        ])
+    );
+    $studentRegistrationCell = '<strong>' . htmlspecialchars($studentRegistration, ENT_QUOTES, 'UTF-8') . '</strong>';
+    if ($studentFilterPage['status'] !== 200 ||
+        !str_contains($studentFilterPage['body'], 'name="generation"') ||
+        !str_contains($studentFilterPage['body'], 'value="2025-2026" selected') ||
+        !str_contains($studentFilterPage['body'], $studentRegistrationCell)) {
+        throw new RuntimeException(sprintf(
+            'Control Escolar no combinó generación, cuatrimestre, estado y búsqueda (HTTP %d, matrícula=%s, generación=%s).',
+            $studentFilterPage['status'],
+            str_contains($studentFilterPage['body'], $studentRegistrationCell) ? 'presente' : 'ausente',
+            str_contains($studentFilterPage['body'], 'value="2025-2026" selected') ? 'seleccionada' : 'sin seleccionar'
+        ));
+    }
+    $otherGenerationQuery = $pdo->prepare(
+        'SELECT DISTINCT generation_year FROM ceptri_students
+         WHERE generation_year <> :generation_year
+         ORDER BY generation_year DESC LIMIT 1'
+    );
+    $otherGenerationQuery->execute(['generation_year' => 2025]);
+    $otherGeneration = $otherGenerationQuery->fetchColumn();
+    if ($otherGeneration !== false) {
+        $otherGenerationPage = requestPage(
+            $curl,
+            $baseUrl . '/students?generation=' . rawurlencode(
+                (int) $otherGeneration . '-' . ((int) $otherGeneration + 1)
+            )
+        );
+        if (!str_contains(
+            $otherGenerationPage['body'],
+            'value="' . (int) $otherGeneration . '-' . ((int) $otherGeneration + 1) . '" selected'
+        ) || str_contains($otherGenerationPage['body'], $studentRegistrationCell)) {
+            throw new RuntimeException(sprintf(
+                'El filtro Control Escolar por otra generación falló (opción=%s; matrícula=%s; ciclo=%s).',
+                str_contains(
+                    $otherGenerationPage['body'],
+                    'value="' . (int) $otherGeneration . '-' . ((int) $otherGeneration + 1) . '" selected'
+                ) ? 'ok' : 'no seleccionada',
+                str_contains($otherGenerationPage['body'], $studentRegistrationCell) ? 'presente' : 'ausente',
+                (string) $otherGeneration
+            ));
+        }
     }
     $checkInitialEnrollment = $pdo->prepare(
         'SELECT COUNT(*) FROM ceptri_student_enrollments WHERE student_id = :student_id AND period_key = :period'
@@ -326,7 +389,8 @@ try {
     if ($financePage['status'] !== 200 ||
         !str_contains($financePage['body'], 'Administración de pagos y registro de alumnos') ||
         !str_contains($financePage['body'], '2026-1 · Enero-Abril') ||
-        !str_contains($financePage['body'], 'Adeudo')) {
+        !str_contains($financePage['body'], 'class="status-badge status-review">Adeudo</span>') ||
+        !str_contains($financePage['body'], 'Estado académico')) {
         throw new RuntimeException('La pantalla de Finanzas no mostró la cuenta recién creada con adeudo.');
     }
     $saveFinancialAccount = requestPage($curl, $baseUrl . '/finance/save-account', [
@@ -360,10 +424,11 @@ try {
         'charge_concept' => 'Inscripción cuatrimestral ' . $studentRegistration,
         'base_amount' => '1000.00',
         'discount_amount' => '50.00',
+        'charge_month' => (int) date('n', strtotime($chargeDueOn)),
         'due_on' => $chargeDueOn,
     ]);
     $findFinancialCharge = $pdo->prepare(
-        'SELECT id, concept, base_amount, discount_amount, due_on
+        'SELECT id, concept, charge_month, base_amount, discount_amount, due_on
          FROM ceptri_financial_charges WHERE account_id = :account_id'
     );
     $findFinancialCharge->execute(['account_id' => $accountId]);
@@ -371,6 +436,7 @@ try {
     if ($saveFinancialCharge['status'] !== 200 || !$financialCharge ||
         (float) $financialCharge['base_amount'] !== 1000.0 ||
         (float) $financialCharge['discount_amount'] !== 50.0 ||
+        (int) $financialCharge['charge_month'] !== (int) date('n', strtotime($chargeDueOn)) ||
         $financialCharge['due_on'] !== $chargeDueOn) {
         preg_match('/<div class="flash[^"]*"[^>]*>(.*?)<\/div>/s', $saveFinancialCharge['body'], $chargeFlash);
         $chargeError = isset($chargeFlash[1])
@@ -416,24 +482,71 @@ try {
         'concept' => 'Pago parcial de prueba',
         'amount' => '250.00',
         'paid_on' => date('Y-m-d'),
+        'payment_month' => (int) date('n'),
         'payment_method' => 'transferencia',
+        'movement_number' => 'MOV-SMOKE-1',
         'payment_reference' => 'SMOKE-REF-1',
         'notes' => 'Prueba HTTP temporal',
         'receipt_pdf' => new CURLFile($documentTempPath, 'application/pdf', 'recibo-smoke.pdf'),
-    ]);
+    ], true);
     $findFinancialPayment = $pdo->prepare(
-        'SELECT id, charge_id, amount, status, receipt_file_key FROM ceptri_financial_payments WHERE folio = :folio'
+        'SELECT id, charge_id, amount, status, payment_month, movement_number, payment_reference, receipt_file_key
+         FROM ceptri_financial_payments WHERE folio = :folio'
     );
     $findFinancialPayment->execute(['folio' => $paymentFolio]);
     $financialPayment = $findFinancialPayment->fetch(PDO::FETCH_ASSOC);
     if ($registerPayment['status'] !== 200 || !$financialPayment ||
         (int) $financialPayment['charge_id'] !== $chargeId ||
         (float) $financialPayment['amount'] !== 250.0 || $financialPayment['status'] !== 'registrado' ||
+        (int) $financialPayment['payment_month'] !== (int) date('n') ||
+        $financialPayment['movement_number'] !== 'MOV-SMOKE-1' ||
         !preg_match('/\A[a-f0-9]{64}\.pdf\z/', (string) $financialPayment['receipt_file_key'])) {
         throw new RuntimeException('No se pudo registrar un pago vinculado al concepto y con comprobante privado.');
     }
+    $paymentJson = json_decode($registerPayment['body'], true);
+    if (!is_array($paymentJson) || ($paymentJson['success'] ?? false) !== true ||
+        ($paymentJson['movement_number'] ?? null) !== 'MOV-SMOKE-1' ||
+        ($paymentJson['payment_reference'] ?? null) !== 'SMOKE-REF-1' ||
+        ($paymentJson['history_pdf_url'] ?? null) !== $baseUrl . '/finance/history-pdf?student_id=' . $studentId ||
+        !str_contains((string) ($paymentJson['receipt_url'] ?? ''), '/finance/receipt-file?id=')) {
+        throw new RuntimeException('La respuesta JSON del pago no incluyó movimiento, comprobante e historial PDF.');
+    }
     $paymentId = (int) $financialPayment['id'];
     $financeReceiptFileKeys[] = $financialPayment['receipt_file_key'];
+    $movementSearch = requestPage(
+        $curl,
+        $baseUrl . '/finance?' . http_build_query(['q' => 'MOV-SMOKE-1', 'period' => '2026-1'])
+    );
+    if ($movementSearch['status'] !== 200 || !str_contains($movementSearch['body'], $studentRegistration)) {
+        throw new RuntimeException('La búsqueda por número de movimiento no encontró la cuenta del alumno.');
+    }
+    $paymentMonth = requestPage($curl, $baseUrl . '/finance?month=' . (int) date('n'));
+    if ($paymentMonth['status'] !== 200 || !str_contains($paymentMonth['body'], $studentRegistration)) {
+        throw new RuntimeException('El filtro mensual no incluyó cuentas con pagos realizados en ese mes.');
+    }
+    $paymentModalPage = requestPage($curl, $baseUrl . '/finance?account_id=' . $accountId . '&payment=1');
+    if ($paymentModalPage['status'] !== 200 ||
+        !str_contains($paymentModalPage['body'], 'finance-payment-backdrop is-open') ||
+        !str_contains($paymentModalPage['body'], 'Comprobante / No. Referencia')) {
+        throw new RuntimeException(sprintf(
+            'El acceso de pago no abrió el modal con las referencias requeridas (HTTP %d; URL %s; modal=%s; referencia=%s; clase=%s; pago=%s; inicio=%s).',
+            $paymentModalPage['status'],
+            $paymentModalPage['url'],
+            str_contains($paymentModalPage['body'], 'finance-payment-backdrop is-open') ? 'abierto' : 'cerrado',
+            str_contains($paymentModalPage['body'], 'Comprobante / No. Referencia') ? 'presente' : 'ausente',
+            str_contains($paymentModalPage['body'], 'finance-payment-modal') ? 'existente' : 'ausente',
+            str_contains($paymentModalPage['body'], 'Registrar Pago') ? 'visible' : 'ausente',
+            trim(substr(preg_replace('/\s+/', ' ', strip_tags($paymentModalPage['body'])), 0, 400))
+        ));
+    }
+    $financeTrajectory = requestPage($curl, $baseUrl . '/finance?account_id=' . $accountId);
+    if ($financeTrajectory['status'] !== 200 ||
+        !str_contains($financeTrajectory['body'], 'MOV-SMOKE-1') ||
+        !str_contains($financeTrajectory['body'], 'SMOKE-REF-1') ||
+        !str_contains($financeTrajectory['body'], 'Monto cobrado real') ||
+        !str_contains($financeTrajectory['body'], 'Cuatrimestre')) {
+        throw new RuntimeException('La trayectoria no mostró folio, movimiento, referencia y desglose del pago.');
+    }
     $receiptDownload = requestPage($curl, $baseUrl . '/finance/receipt-file?id=' . $paymentId);
     if ($receiptDownload['status'] !== 200 ||
         !str_starts_with($receiptDownload['content_type'], 'application/pdf') ||
@@ -459,7 +572,9 @@ try {
         'concept' => 'Pago corregido de prueba',
         'amount' => '200.00',
         'paid_on' => date('Y-m-d'),
+        'payment_month' => (int) date('n'),
         'payment_method' => 'transferencia',
+        'movement_number' => 'MOV-SMOKE-2',
         'payment_reference' => 'SMOKE-REF-2',
         'notes' => 'Referencia corregida',
     ]);
@@ -503,7 +618,9 @@ try {
         'concept' => 'Liquidación de prueba',
         'amount' => '950.00',
         'paid_on' => date('Y-m-d'),
+        'payment_month' => (int) date('n'),
         'payment_method' => 'efectivo',
+        'movement_number' => 'MOV-SMOKE-3',
         'payment_reference' => 'SMOKE-REF-3',
         'notes' => '',
     ]);
@@ -822,6 +939,60 @@ try {
     $newPeriodAccount = $findFinancialAccount->fetch(PDO::FETCH_ASSOC);
     if (!$newPeriodAccount || $newPeriodAccount['status'] !== 'adeudo') {
         throw new RuntimeException('La reinscripción no generó una cuenta de adeudo para el nuevo cuatrimestre.');
+    }
+    $generationFinancePage = requestPage(
+        $curl,
+        $baseUrl . '/finance?generation=2025-2026&period=2027-2&career=' .
+            rawurlencode('Especialidad en Derecho Administrativo (EDA)')
+    );
+    $studentRegistrationCell = '<td><strong>' .
+        htmlspecialchars($studentRegistration, ENT_QUOTES, 'UTF-8') . '</strong></td>';
+    if ($generationFinancePage['status'] !== 200 ||
+        !str_contains($generationFinancePage['body'], 'name="generation"') ||
+        !str_contains($generationFinancePage['body'], 'value="2025-2026" selected') ||
+        !str_contains($generationFinancePage['body'], $studentRegistrationCell)) {
+        throw new RuntimeException('El filtro de generación no combinó correctamente el año, cuatrimestre y carrera.');
+    }
+    $academicStatusFinancePage = requestPage(
+        $curl,
+        $baseUrl . '/finance?academic_status=activo&generation=2025-2026&period=2027-2&career=' .
+            rawurlencode('Especialidad en Derecho Administrativo (EDA)')
+    );
+    if ($academicStatusFinancePage['status'] !== 200 ||
+        !str_contains($academicStatusFinancePage['body'], 'name="academic_status"') ||
+        !str_contains($academicStatusFinancePage['body'], 'value="activo" selected') ||
+        !str_contains($academicStatusFinancePage['body'], $studentRegistrationCell) ||
+        !str_contains($academicStatusFinancePage['body'], 'Estado académico')) {
+        throw new RuntimeException('El filtro académico de Finanzas no combinó estado, generación, cuatrimestre y carrera.');
+    }
+    $inactiveAcademicStatusFinancePage = requestPage(
+        $curl,
+        $baseUrl . '/finance?academic_status=baja&generation=2025-2026&period=2027-2&career=' .
+            rawurlencode('Especialidad en Derecho Administrativo (EDA)')
+    );
+    if (!str_contains($inactiveAcademicStatusFinancePage['body'], 'value="baja" selected') ||
+        str_contains($inactiveAcademicStatusFinancePage['body'], $studentRegistrationCell)) {
+        throw new RuntimeException('El filtro académico de Finanzas incluyó un alumno Activo al solicitar Baja.');
+    }
+    $otherFinanceGenerationQuery = $pdo->prepare(
+        'SELECT DISTINCT generation_year FROM ceptri_students
+         WHERE generation_year <> :generation_year
+         ORDER BY generation_year DESC LIMIT 1'
+    );
+    $otherFinanceGenerationQuery->execute(['generation_year' => 2025]);
+    $otherFinanceGeneration = $otherFinanceGenerationQuery->fetchColumn();
+    if ($otherFinanceGeneration !== false) {
+        $otherFinanceGenerationLabel = (int) $otherFinanceGeneration . '-' . ((int) $otherFinanceGeneration + 1);
+        $otherGenerationFinancePage = requestPage(
+            $curl,
+            $baseUrl . '/finance?generation=' . rawurlencode($otherFinanceGenerationLabel) . '&period=2027-2'
+        );
+        if (!str_contains(
+            $otherGenerationFinancePage['body'],
+            'value="' . $otherFinanceGenerationLabel . '" selected'
+        ) || str_contains($otherGenerationFinancePage['body'], $studentRegistrationCell)) {
+            throw new RuntimeException('El filtro de generación incluyó un alumno de otra cohorte.');
+        }
     }
 
     $studentPage = requestPage($curl, $baseUrl . '/students?edit=' . $studentId);
@@ -1249,6 +1420,79 @@ try {
         throw new RuntimeException('El alumno recibió acceso a módulos ajenos a sus permisos.');
     }
 
+    $sessionPrimaryCurl = curl_init();
+    $sessionCurl = curl_init();
+    if ($sessionPrimaryCurl === false || $sessionCurl === false) {
+        throw new RuntimeException('No se pudieron iniciar las sesiones HTTP para probar la concurrencia.');
+    }
+    foreach ([$sessionPrimaryCurl, $sessionCurl] as $sessionTestCurl) {
+        curl_setopt_array($sessionTestCurl, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_COOKIEFILE => '',
+            CURLOPT_TIMEOUT => 10,
+            CURLOPT_USERAGENT => 'CEPTRI local session smoke test',
+        ]);
+    }
+    $primaryLoginPage = requestPage($sessionPrimaryCurl, $baseUrl . '/auth');
+    $primaryLogin = requestPage($sessionPrimaryCurl, $baseUrl . '/auth/login', [
+        'csrf' => csrfFromPage($primaryLoginPage['body']),
+        'identifier' => $username,
+        'password' => $password,
+    ]);
+    if ($primaryLogin['status'] !== 200 || !str_ends_with($primaryLogin['url'], '/admin')) {
+        throw new RuntimeException('No se pudo iniciar la sesión principal para probar la concurrencia.');
+    }
+    $secondLoginPage = requestPage($sessionCurl, $baseUrl . '/auth');
+    $secondLogin = requestPage($sessionCurl, $baseUrl . '/auth/login', [
+        'csrf' => csrfFromPage($secondLoginPage['body']),
+        'identifier' => $username,
+        'password' => $password,
+    ]);
+    if ($secondLogin['status'] !== 200 || !str_ends_with($secondLogin['url'], '/admin')) {
+        throw new RuntimeException('No se pudo iniciar la segunda sesión del mismo usuario.');
+    }
+
+    $replacedSession = requestPage($sessionPrimaryCurl, $baseUrl . '/admin');
+    if (!str_ends_with($replacedSession['url'], '/auth/expired?reason=other') ||
+        !str_contains($replacedSession['body'], 'La sesión se abrió en otro lugar')) {
+        throw new RuntimeException(sprintf(
+            'La sesión anterior no fue invalidada al iniciar sesión desde otro dispositivo (HTTP %d, %s).',
+            $replacedSession['status'],
+            $replacedSession['url']
+        ));
+    }
+
+    $expireSession = $pdo->prepare(
+        'UPDATE ceptri_user_sessions SET last_activity = :last_activity WHERE user_id = :user_id'
+    );
+    $expireSession->execute([
+        'last_activity' => time() - 1200,
+        'user_id' => $userId,
+    ]);
+    $expiredSession = requestPage($sessionCurl, $baseUrl . '/admin');
+    if (!str_ends_with($expiredSession['url'], '/auth/expired?reason=inactive') ||
+        !str_contains($expiredSession['body'], 'Su sesión ha expirado por inactividad')) {
+        throw new RuntimeException('Una sesión inactiva por 20 minutos no fue finalizada correctamente.');
+    }
+    $activeSessionCount = $pdo->prepare(
+        'SELECT COUNT(*) FROM ceptri_user_sessions WHERE user_id = :user_id'
+    );
+    $activeSessionCount->execute(['user_id' => $userId]);
+    if ((int) $activeSessionCount->fetchColumn() !== 0) {
+        throw new RuntimeException('La expiración por inactividad no limpió el registro de sesión activa.');
+    }
+
+    $reauthPage = requestPage($sessionPrimaryCurl, $baseUrl . '/auth');
+    $reauth = requestPage($sessionPrimaryCurl, $baseUrl . '/auth/login', [
+        'csrf' => csrfFromPage($reauthPage['body']),
+        'identifier' => $username,
+        'password' => $password,
+    ]);
+    if ($reauth['status'] !== 200 || !str_ends_with($reauth['url'], '/admin')) {
+        throw new RuntimeException('El usuario no pudo volver a autenticarse inmediatamente tras la expiración.');
+    }
+
     $financeRoleId = $pdo->query("SELECT id FROM bee_roles WHERE slug = 'finanzas'")->fetchColumn();
     if ($financeRoleId === false) {
         throw new RuntimeException('No existe el rol Finanzas para comprobar el acceso al módulo.');
@@ -1302,13 +1546,21 @@ try {
         !str_starts_with($financeStudentHistory['body'], '%PDF-')) {
         throw new RuntimeException('El rol Finanzas no pudo exportar el historial de pagos permitido.');
     }
-    if (requestPage($financeCurl, $baseUrl . '/students')['status'] !== 403 ||
-        requestPage($financeCurl, $baseUrl . '/academic')['status'] !== 403 ||
-        requestPage($financeCurl, $baseUrl . '/records')['status'] !== 403) {
-        throw new RuntimeException('El rol Finanzas recibió acceso a un módulo fuera de sus permisos.');
+    $financeRestrictedResponses = [
+        requestPage($financeCurl, $baseUrl . '/students'),
+        requestPage($financeCurl, $baseUrl . '/academic'),
+        requestPage($financeCurl, $baseUrl . '/records'),
+    ];
+    if (array_filter($financeRestrictedResponses, static fn (array $response): bool => $response['status'] !== 403)) {
+        throw new RuntimeException(sprintf(
+            'El rol Finanzas recibió acceso a un módulo fuera de sus permisos (HTTP %d, %d, %d).',
+            $financeRestrictedResponses[0]['status'],
+            $financeRestrictedResponses[1]['status'],
+            $financeRestrictedResponses[2]['status']
+        ));
     }
 
-    echo "Pruebas HTTP OK: administración, padrón, expediente digital, Finanzas, portal alumno, perfil, horarios, asistencia, calificaciones, actas con firma y revisión, PDF, CSRF y permisos.\n";
+    echo "Pruebas HTTP OK: administración, padrón, expediente digital, Finanzas, portal alumno, perfil, horarios, asistencia, calificaciones, actas con firma y revisión, PDF, CSRF, permisos, sesión única y expiración tras 20 minutos.\n";
 } finally {
     $receiptStorageDirectory = dirname(__DIR__) . '/private/finance-receipts';
     foreach (array_unique($financeReceiptFileKeys) as $fileKey) {
@@ -1378,6 +1630,12 @@ try {
     }
     if ($studentPortalCurl instanceof CurlHandle) {
         curl_close($studentPortalCurl);
+    }
+    if ($sessionCurl instanceof CurlHandle) {
+        curl_close($sessionCurl);
+    }
+    if ($sessionPrimaryCurl instanceof CurlHandle) {
+        curl_close($sessionPrimaryCurl);
     }
     curl_close($curl);
 }

@@ -18,9 +18,28 @@ class studentsController extends Controller implements ControllerInterface
         $user = CeptriAccess::requirePermission('students.manage');
         $pdo = Db::connect(true);
         $search = trim((string) ($_GET['q'] ?? ''));
-        $status = (string) ($_GET['status'] ?? 'todos');
+        $status = trim((string) ($_GET['status'] ?? 'todos'));
+        $period = trim((string) ($_GET['period'] ?? 'todos'));
+        $generation = trim((string) ($_GET['generation'] ?? 'todos'));
         if (!in_array($status, ['todos', 'activo', 'baja', 'egresado'], true)) {
             $status = 'todos';
+        }
+        $filterPeriodOptions = $pdo->query(
+            'SELECT DISTINCT period_key FROM ceptri_student_enrollments ORDER BY period_key DESC'
+        )->fetchAll(PDO::FETCH_COLUMN);
+        $generationOptions = array_map('strval', $pdo->query(
+            'SELECT DISTINCT generation_year FROM ceptri_students ORDER BY generation_year DESC'
+        )->fetchAll(PDO::FETCH_COLUMN));
+        if ($period !== 'todos' && !in_array($period, $filterPeriodOptions, true)) {
+            $period = 'todos';
+        }
+        $generationStartYear = $generation === 'todos'
+            ? null
+            : CeptriAcademicCycle::startYearFromLabel($generation);
+        if ($generation !== 'todos' &&
+            ($generationStartYear === null || !in_array((string) $generationStartYear, $generationOptions, true))) {
+            $generation = 'todos';
+            $generationStartYear = null;
         }
 
         $conditions = [];
@@ -34,9 +53,22 @@ class studentsController extends Controller implements ControllerInterface
             $conditions[] = 's.estado = :estado';
             $parameters['estado'] = $status;
         }
+        if ($period !== 'todos') {
+            $conditions[] = 'EXISTS (
+                SELECT 1 FROM ceptri_student_enrollments filtered_enrollment
+                WHERE filtered_enrollment.student_id = s.id
+                    AND filtered_enrollment.period_key = :period_key
+            )';
+            $parameters['period_key'] = $period;
+        }
+        if ($generation !== 'todos') {
+            $conditions[] = 's.generation_year = :generation_year';
+            $parameters['generation_year'] = $generationStartYear;
+        }
         $where = $conditions ? 'WHERE ' . implode(' AND ', $conditions) : '';
         $list = $pdo->prepare(
             "SELECT s.id, s.matricula, s.nombre_completo, s.email, s.telefono, s.carrera, s.estado,
+                    s.generation_year,
                     (SELECT e.period_key
                      FROM ceptri_student_enrollments e
                      WHERE e.student_id = s.id
@@ -54,7 +86,7 @@ class studentsController extends Controller implements ControllerInterface
 
         if ($selectedId) {
             $selectedQuery = $pdo->prepare(
-                'SELECT id, matricula, nombre_completo, email, telefono, carrera, estado
+                'SELECT id, matricula, nombre_completo, email, telefono, carrera, estado, generation_year
                  FROM ceptri_students
                  WHERE id = :id
                  LIMIT 1'
@@ -83,7 +115,7 @@ class studentsController extends Controller implements ControllerInterface
             }
         }
         unset($student);
-        $periodOptions = $this->periodOptions();
+        $periodOptions = $this->periodOptions($filterPeriodOptions);
         $enrolledPeriods = array_column($enrollments, 'period_key');
         $availablePeriods = array_values(array_filter(
             $periodOptions,
@@ -101,10 +133,14 @@ class studentsController extends Controller implements ControllerInterface
             'enrollments' => $enrollments,
             'careers' => self::CAREERS,
             'periodOptions' => $periodOptions,
+            'filterPeriodOptions' => $filterPeriodOptions,
+            'generationOptions' => $generationOptions,
             'availablePeriods' => $availablePeriods,
             'defaultPeriod' => $this->currentPeriod(),
             'search' => $search,
             'statusFilter' => $status,
+            'periodFilter' => $period,
+            'generationFilter' => $generation,
             'flash' => $this->consumeFlash(),
         ]);
         $this->render();
@@ -145,6 +181,7 @@ class studentsController extends Controller implements ControllerInterface
         if (!$studentId && !$this->validPeriod($initialPeriod)) {
             $this->fail('Selecciona un cuatrimestre válido para la inscripción inicial.');
         }
+        $generationYear = $studentId ? null : CeptriAcademicCycle::startYearFromPeriod($initialPeriod);
 
         try {
             $pdo->beginTransaction();
@@ -173,9 +210,9 @@ class studentsController extends Controller implements ControllerInterface
             } else {
                 $insert = $pdo->prepare(
                     'INSERT INTO ceptri_students
-                        (matricula, nombre_completo, email, telefono, carrera, estado, created_by, updated_by)
+                        (matricula, nombre_completo, email, telefono, carrera, estado, generation_year, created_by, updated_by)
                      VALUES
-                        (:matricula, :nombre, :email, :telefono, :carrera, :estado, :created_by, :updated_by)'
+                        (:matricula, :nombre, :email, :telefono, :carrera, :estado, :generation_year, :created_by, :updated_by)'
                 );
                 $insert->execute([
                     'matricula' => $registration,
@@ -184,6 +221,7 @@ class studentsController extends Controller implements ControllerInterface
                     'telefono' => $phone !== '' ? $phone : null,
                     'carrera' => $career,
                     'estado' => $studentStatus,
+                    'generation_year' => $generationYear,
                     'created_by' => (int) $user['id'],
                     'updated_by' => (int) $user['id'],
                 ]);
@@ -216,7 +254,7 @@ class studentsController extends Controller implements ControllerInterface
         $this->setFlash('success', $studentId && filter_input(INPUT_POST, 'student_id', FILTER_VALIDATE_INT)
             ? 'El expediente del alumno se actualizó correctamente.'
             : 'El alumno quedó registrado e inscrito al cuatrimestre seleccionado.');
-        Redirect::to('students?edit=' . $studentId);
+        Redirect::to('students?' . http_build_query($this->returnFiltersFromPost() + ['edit' => $studentId]));
     }
 
     public function enroll()
@@ -266,19 +304,57 @@ class studentsController extends Controller implements ControllerInterface
         }
 
         $this->setFlash('success', 'La inscripción al cuatrimestre se registró correctamente.');
-        Redirect::to('students?edit=' . $studentId);
+        Redirect::to('students?' . http_build_query($this->returnFiltersFromPost() + ['edit' => $studentId]));
     }
 
-    private function periodOptions(): array
+    private function periodOptions(array $periodKeys = []): array
+    {
+        $options = [];
+        $monthsByTerm = [1 => 'Enero-Abril', 2 => 'Mayo-Agosto', 3 => 'Septiembre-Diciembre'];
+        foreach (array_unique(array_merge($periodKeys, array_column($this->periodOptionsForRegistration(), 'key'))) as $key) {
+            [$year, $number] = array_pad(explode('-', (string) $key, 2), 2, '');
+            $termLabel = $monthsByTerm[(int) $number] ?? '';
+            $options[] = [
+                'key' => (string) $key,
+                'label' => $key . ($termLabel !== '' ? '-' . $termLabel : ''),
+            ];
+        }
+        usort($options, static fn(array $left, array $right): int => strcmp($right['key'], $left['key']));
+        return $options;
+    }
+
+    private function periodOptionsForRegistration(): array
     {
         $options = [];
         for ($year = 2020; $year <= (int) date('Y') + 5; $year++) {
-            foreach ([1 => 'Enero-Abril', 2 => 'Mayo-Agosto', 3 => 'Septiembre-Diciembre'] as $number => $months) {
-                $key = sprintf('%04d-%d', $year, $number);
-                $options[] = ['key' => $key, 'label' => $key . '-' . $months];
+            foreach ([1, 2, 3] as $term) {
+                $options[] = ['key' => sprintf('%04d-%d', $year, $term)];
             }
         }
         return $options;
+    }
+
+    private function returnFiltersFromPost(): array
+    {
+        $status = (string) ($_POST['return_status'] ?? 'todos');
+        if (!in_array($status, ['todos', 'activo', 'baja', 'egresado'], true)) {
+            $status = 'todos';
+        }
+        $period = trim((string) ($_POST['return_period'] ?? 'todos'));
+        if ($period !== 'todos' && !$this->validPeriod($period)) {
+            $period = 'todos';
+        }
+        $generation = trim((string) ($_POST['return_generation'] ?? 'todos'));
+        if ($generation !== 'todos' && CeptriAcademicCycle::startYearFromLabel($generation) === null) {
+            $generation = 'todos';
+        }
+
+        return [
+            'q' => mb_substr(trim((string) ($_POST['return_q'] ?? '')), 0, 160),
+            'status' => $status,
+            'period' => $period,
+            'generation' => $generation,
+        ];
     }
 
     private function currentPeriod(): string

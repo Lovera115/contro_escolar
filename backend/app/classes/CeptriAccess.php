@@ -2,6 +2,8 @@
 
 final class CeptriAccess
 {
+    public const SESSION_IDLE_TIMEOUT = 1200;
+
     public static function currentUser(): ?array
     {
         if (!Auth::validate()) {
@@ -12,6 +14,38 @@ final class CeptriAccess
         if (!is_numeric($sessionUserId)) {
             return null;
         }
+
+        $sessionHash = hash('sha256', session_id());
+        $sessionStatement = Db::connect(true)->prepare(
+            'SELECT session_hash, last_activity
+             FROM ceptri_user_sessions
+             WHERE user_id = :user_id
+             LIMIT 1'
+        );
+        $sessionStatement->execute(['user_id' => (int) $sessionUserId]);
+        $activeSession = $sessionStatement->fetch(PDO::FETCH_ASSOC);
+        if (!$activeSession || !hash_equals((string) $activeSession['session_hash'], $sessionHash)) {
+            self::terminateCurrentSession(false);
+            Redirect::to('auth/expired?reason=other');
+        }
+
+        $now = time();
+        if ($now - (int) $activeSession['last_activity'] >= self::SESSION_IDLE_TIMEOUT) {
+            self::terminateCurrentSession(true);
+            Redirect::to('auth/expired?reason=inactive');
+        }
+
+        $touchSession = Db::connect(true)->prepare(
+            'UPDATE ceptri_user_sessions
+             SET last_activity = :last_activity
+             WHERE user_id = :user_id AND session_hash = :session_hash'
+        );
+        $touchSession->execute([
+            'last_activity' => $now,
+            'user_id' => (int) $sessionUserId,
+            'session_hash' => $sessionHash,
+        ]);
+        $_SESSION['ceptri_last_activity'] = $now;
 
         $statement = Db::connect(true)->prepare(
             'SELECT u.id, u.username, u.email, u.nombre_completo, u.activo, r.slug AS role_slug
@@ -25,7 +59,7 @@ final class CeptriAccess
         $user = $statement->fetch(PDO::FETCH_ASSOC);
 
         if (!$user || (int) $user['activo'] !== 1) {
-            Auth::logout();
+            self::terminateCurrentSession(true);
             return null;
         }
 
@@ -42,7 +76,7 @@ final class CeptriAccess
         ]);
         $adminOverride = $override->fetchColumn();
         if ($adminOverride !== false && (int) $adminOverride !== 1) {
-            Auth::logout();
+            self::terminateCurrentSession(true);
             return null;
         }
 
@@ -104,5 +138,38 @@ final class CeptriAccess
         }
 
         return $user;
+    }
+
+    public static function activateSession(int $userId): void
+    {
+        $sessionHash = hash('sha256', session_id());
+        $now = time();
+        $statement = Db::connect(true)->prepare(
+            'INSERT INTO ceptri_user_sessions (user_id, session_hash, last_activity)
+             VALUES (:user_id, :session_hash, :last_activity)
+             ON DUPLICATE KEY UPDATE session_hash = VALUES(session_hash), last_activity = VALUES(last_activity)'
+        );
+        $statement->execute([
+            'user_id' => $userId,
+            'session_hash' => $sessionHash,
+            'last_activity' => $now,
+        ]);
+        $_SESSION['ceptri_last_activity'] = $now;
+    }
+
+    public static function terminateCurrentSession(bool $revokeActiveRecord): void
+    {
+        $userId = $_SESSION['user_session']['id'] ?? null;
+        if ($revokeActiveRecord && is_numeric($userId) && session_id() !== '') {
+            $statement = Db::connect(true)->prepare(
+                'DELETE FROM ceptri_user_sessions
+                 WHERE user_id = :user_id AND session_hash = :session_hash'
+            );
+            $statement->execute([
+                'user_id' => (int) $userId,
+                'session_hash' => hash('sha256', session_id()),
+            ]);
+        }
+        Auth::logout();
     }
 }

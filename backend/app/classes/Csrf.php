@@ -2,12 +2,10 @@
 
 class Csrf
 {
-  
-  private $length = 32; // longitud de nuestro token
-  private $token; // token
-  private $token_expiration; // tiempo de expiración
-  private $expiration_time = 60 * 5; // 5 minutos de expiración
-  
+
+  private $length = 32;
+  private $token;
+
   // Crear nuestro token si no existe y es el primer ingreso al sitio
   public function __construct()
   {
@@ -15,19 +13,17 @@ class Csrf
       $this->generate();
       $_SESSION['csrf_token'] =
       [
-        'token'      => $this->token,
-        'expiration' => $this->token_expiration
+        'token' => $this->token
       ];
-      
+
       return $this;
     }
 
     $this->token            = $_SESSION['csrf_token']['token'];
-    $this->token_expiration = $_SESSION['csrf_token']['expiration'];
 
     return $this;
   }
-  
+
   /**
    * Método para generar un nuevo token
    *
@@ -38,15 +34,16 @@ class Csrf
     if (function_exists('random_bytes')) {
       $this->token = bin2hex(random_bytes($this->length));
     } elseif (function_exists('openssl_random_pseudo_bytes')) {
-      $this->token = bin2hex(openssl_random_pseudo_bytes($this->length));
-    } else {
-      $this->token = '';
-      for ($i = 0; $i < $this->length; $i++) {
-          $this->token .= dechex(mt_rand(0, 15));
+      $strong = false;
+      $bytes = openssl_random_pseudo_bytes($this->length, $strong);
+      if ($bytes === false || !$strong) {
+        throw new RuntimeException('No se pudo generar un token CSRF criptográficamente seguro.');
       }
+      $this->token = bin2hex($bytes);
+    } else {
+      throw new RuntimeException('No hay un generador criptográfico disponible para el token CSRF.');
     }
 
-    $this->token_expiration = time() + $this->expiration_time;
     return $this->token;
   }
 
@@ -61,12 +58,7 @@ class Csrf
   {
     $self = new self();
 
-    // Validando el tiempo de expiración del token
-    if($validate_expiration && $self->get_expiration() < time()) {
-      return false;
-    }
-
-    if($csrf_token !== $self->get_token()) {
+    if(!hash_equals($self->get_token(), $csrf_token)) {
       return false;
     }
 
@@ -81,15 +73,5 @@ class Csrf
   public function get_token()
   {
     return $this->token;
-  }
-
-  /**
-   * Método para obtener la expiración del token
-   *
-   * @return void
-   */
-  public function get_expiration()
-  {
-    return $this->token_expiration;
   }
 }
