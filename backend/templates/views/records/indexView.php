@@ -43,7 +43,7 @@
             <div class="records-student-list">
                 <?php foreach ($d->students as $student): ?>
                     <?php $complete = (int) $student->approved_count === (int) $d->requirementCount && (int) $d->requirementCount > 0; ?>
-                    <a class="records-student-card <?= $d->selectedStudent && (int) $d->selectedStudent->id === (int) $student->id ? 'records-student-card-active' : '' ?>" href="<?= htmlspecialchars(URL . 'records?student_id=' . (int) $student->id . ($d->search !== '' ? '&q=' . rawurlencode($d->search) : ''), ENT_QUOTES, 'UTF-8') ?>">
+                    <a class="records-student-card <?= $complete ? 'records-student-card-complete' : 'records-student-card-pending' ?> <?= $d->selectedStudent && (int) $d->selectedStudent->id === (int) $student->id ? 'records-student-card-active' : '' ?>" href="<?= htmlspecialchars(URL . 'records?student_id=' . (int) $student->id . ($d->search !== '' ? '&q=' . rawurlencode($d->search) : ''), ENT_QUOTES, 'UTF-8') ?>">
                         <strong><?= htmlspecialchars($student->nombre_completo, ENT_QUOTES, 'UTF-8') ?></strong>
                         <span><?= htmlspecialchars($student->matricula, ENT_QUOTES, 'UTF-8') ?> · <?= htmlspecialchars($student->carrera, ENT_QUOTES, 'UTF-8') ?></span>
                         <small><?= (int) $student->approved_count ?>/<?= (int) $d->requirementCount ?> aprobados
@@ -106,7 +106,7 @@
                                 }
                                 : ['Sin archivo', 'status-missing'];
                         ?>
-                        <article class="records-document-card">
+                        <article class="records-document-card <?= $document ? 'records-document-' . htmlspecialchars($document->status, ENT_QUOTES, 'UTF-8') : 'records-document-missing' ?>">
                             <div class="records-document-info">
                                 <span class="records-document-icon" aria-hidden="true">PDF</span>
                                 <div>

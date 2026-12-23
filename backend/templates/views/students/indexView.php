@@ -32,6 +32,7 @@ $studentFilterFields = static function () use ($studentFilterQuery): void {
             <h1>Padrón e inscripción de alumnos</h1>
             <p>Expedientes centrales e inscripciones organizadas por cuatrimestre.</p>
         </div>
+        <a class="button button-primary" href="<?= htmlspecialchars(URL . 'students/register', ENT_QUOTES, 'UTF-8') ?>">＋ Registrar alumno</a>
         <form method="post" action="<?= htmlspecialchars(URL . 'auth/logout', ENT_QUOTES, 'UTF-8') ?>">
             <input type="hidden" name="csrf" value="<?= htmlspecialchars($d->csrfToken, ENT_QUOTES, 'UTF-8') ?>">
             <button class="button button-secondary" type="submit">Cerrar sesión</button>
@@ -44,7 +45,7 @@ $studentFilterFields = static function () use ($studentFilterQuery): void {
         </div>
     <?php endif; ?>
 
-    <div class="student-registry-layout">
+    <div class="student-registry-layout student-list-only">
         <section class="panel">
             <div class="panel-heading">
                 <div><span class="eyebrow">EXPEDIENTES</span><h2>Alumnos registrados</h2></div>
@@ -106,16 +107,15 @@ $studentFilterFields = static function () use ($studentFilterQuery): void {
             </div>
         </section>
 
+        <?php if ($d->selectedStudent): ?>
         <section class="panel">
             <div class="panel-heading">
-                <div><span class="eyebrow">EXPEDIENTE</span><h2><?= $d->selectedStudent ? 'Editar alumno' : 'Registrar alumno' ?></h2></div>
+                <div><span class="eyebrow">EXPEDIENTE</span><h2>Editar alumno</h2></div>
             </div>
             <form class="stack-form" method="post" action="<?= htmlspecialchars(URL . 'students/save', ENT_QUOTES, 'UTF-8') ?>">
                 <input type="hidden" name="csrf" value="<?= htmlspecialchars($d->csrfToken, ENT_QUOTES, 'UTF-8') ?>">
                 <?php $studentFilterFields(); ?>
-                <?php if ($d->selectedStudent): ?>
-                    <input type="hidden" name="student_id" value="<?= (int) $d->selectedStudent->id ?>">
-                <?php endif; ?>
+                <input type="hidden" name="student_id" value="<?= (int) $d->selectedStudent->id ?>">
                 <label>Matrícula
                     <input name="matricula" maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9-]{2,31}" required placeholder="Ej. 2024-0312" value="<?= htmlspecialchars($d->selectedStudent->matricula ?? '', ENT_QUOTES, 'UTF-8') ?>">
                 </label>
@@ -143,31 +143,15 @@ $studentFilterFields = static function () use ($studentFilterQuery): void {
                         <option value="egresado" <?= ($d->selectedStudent->estado ?? '') === 'egresado' ? 'selected' : '' ?>>Egresado</option>
                     </select>
                 </label>
-                <?php if (!$d->selectedStudent): ?>
-                    <label>Cuatrimestre de inscripción
-                        <select name="period_key" id="student-initial-period" required>
-                            <?php foreach ($d->periodOptions as $period): ?>
-                                <option value="<?= htmlspecialchars($period->key, ENT_QUOTES, 'UTF-8') ?>" <?= $period->key === $d->defaultPeriod ? 'selected' : '' ?>><?= htmlspecialchars($period->label, ENT_QUOTES, 'UTF-8') ?></option>
-                            <?php endforeach; ?>
-                        </select>
-                        <small>Se crea el expediente y su primera inscripción en una sola operación.</small>
-                    </label>
-                    <label>Generación (año)
-                        <input id="student-generation-preview" type="text" value="<?= htmlspecialchars(CeptriAcademicCycle::label(CeptriAcademicCycle::startYearFromPeriod($d->defaultPeriod)), ENT_QUOTES, 'UTF-8') ?>" readonly aria-describedby="student-generation-help">
-                        <small id="student-generation-help">Se asigna automáticamente con el año del cuatrimestre de inscripción y se comparte con Finanzas.</small>
-                    </label>
-                <?php else: ?>
-                    <label>Generación (año)
-                        <input type="text" value="<?= htmlspecialchars(CeptriAcademicCycle::label($d->selectedStudent->generation_year), ENT_QUOTES, 'UTF-8') ?>" readonly>
-                        <small>La generación original se conserva al agregar nuevas inscripciones.</small>
-                    </label>
-                <?php endif; ?>
-                <button class="button button-primary" type="submit"><?= $d->selectedStudent ? 'Guardar cambios' : 'Registrar e inscribir' ?></button>
-                <?php if ($d->selectedStudent): ?>
-                    <a class="cancel-link" href="<?= htmlspecialchars(URL . 'students?' . http_build_query($studentFilterQuery), ENT_QUOTES, 'UTF-8') ?>">Cancelar edición</a>
-                <?php endif; ?>
+                <label>Generación (año)
+                    <input type="text" value="<?= htmlspecialchars(CeptriAcademicCycle::label($d->selectedStudent->generation_year), ENT_QUOTES, 'UTF-8') ?>" readonly>
+                    <small>La generación original se conserva al agregar nuevas inscripciones.</small>
+                </label>
+                <button class="button button-primary" type="submit">Guardar cambios</button>
+                <a class="cancel-link" href="<?= htmlspecialchars(URL . 'students?' . http_build_query($studentFilterQuery), ENT_QUOTES, 'UTF-8') ?>">Cancelar edición</a>
             </form>
         </section>
+        <?php endif; ?>
     </div>
 
     <?php if ($d->selectedStudent): ?>
@@ -184,12 +168,16 @@ $studentFilterFields = static function () use ($studentFilterQuery): void {
                     <label>Inscribir a otro cuatrimestre
                         <select name="period_key" required>
                             <?php foreach ($d->availablePeriods as $period): ?>
-                                <option value="<?= htmlspecialchars($period->key, ENT_QUOTES, 'UTF-8') ?>" <?= $period->key === $d->defaultPeriod ? 'selected' : '' ?>><?= htmlspecialchars($period->label, ENT_QUOTES, 'UTF-8') ?></option>
+                                <option value="<?= htmlspecialchars($period->key, ENT_QUOTES, 'UTF-8') ?>" <?= $period->key === $d->defaultPeriod ? 'selected' : '' ?>>
+                                    <?= htmlspecialchars($period->label, ENT_QUOTES, 'UTF-8') ?><?= $period->key === $d->defaultPeriod ? ' · periodo actual' : '' ?>
+                                </option>
                             <?php endforeach; ?>
                         </select>
                     </label>
                     <button class="button button-primary" type="submit">Registrar inscripción</button>
                 </form>
+            <?php elseif ($d->selectedStudent->estado === 'activo'): ?>
+                <p class="muted">Este alumno ya tiene inscripción en todos los cuatrimestres disponibles.</p>
             <?php elseif ($d->selectedStudent->estado !== 'activo'): ?>
                 <p class="muted">El alumno no está activo; no se pueden agregar nuevas inscripciones.</p>
             <?php endif; ?>
@@ -214,19 +202,5 @@ $studentFilterFields = static function () use ($studentFilterQuery): void {
     <?php endif; ?>
 </main>
 </div>
-<script>
-(() => {
-    const period = document.getElementById('student-initial-period');
-    const generation = document.getElementById('student-generation-preview');
-    if (!period || !generation) return;
-    const updateGeneration = () => {
-        const [yearText, termText] = period.value.split('-');
-        const startYear = Number(yearText) - (Number(termText) < 3 ? 1 : 0);
-        generation.value = `${startYear}-${startYear + 1}`;
-    };
-    period.addEventListener('change', updateGeneration);
-    updateGeneration();
-})();
-</script>
 </body>
 </html>

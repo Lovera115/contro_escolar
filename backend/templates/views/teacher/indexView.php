@@ -47,7 +47,7 @@ $actaLabels = ['borrador' => 'Borrador', 'enviada' => 'En revisión', 'aprobada'
         <?php if (count($d->assignments) > 0): ?>
             <div class="teacher-assignment-grid">
                 <?php foreach ($d->assignments as $assignment): ?>
-                    <a class="teacher-assignment-card" href="<?= htmlspecialchars(URL . 'teacher?period=' . rawurlencode($d->period) . '&assignment_id=' . (int) $assignment->group_subject_id, ENT_QUOTES, 'UTF-8') ?>">
+                    <a class="teacher-assignment-card <?= $assignment->acta_status === 'aprobada' ? 'teacher-assignment-approved' : ($assignment->acta_status === 'rechazada' ? 'teacher-assignment-rejected' : 'teacher-assignment-review') ?>" href="<?= htmlspecialchars(URL . 'teacher?period=' . rawurlencode($d->period) . '&assignment_id=' . (int) $assignment->group_subject_id, ENT_QUOTES, 'UTF-8') ?>">
                         <span class="eyebrow"><?= htmlspecialchars($assignment->period_key, ENT_QUOTES, 'UTF-8') ?> · <?= htmlspecialchars($assignment->group_name, ENT_QUOTES, 'UTF-8') ?></span>
                         <strong><?= htmlspecialchars($assignment->subject_name, ENT_QUOTES, 'UTF-8') ?></strong>
                         <small><?= htmlspecialchars($assignment->career, ENT_QUOTES, 'UTF-8') ?> · <?= (int) $assignment->student_count ?> alumnos</small>

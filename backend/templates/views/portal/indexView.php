@@ -82,7 +82,7 @@ $average = $d->average === null ? '—' : number_format((float) $d->average, 2);
             <div class="portal-document-list">
                 <?php foreach ($d->documents as $document): ?>
                     <?php $statusClass = match ($document->status) { 'aprobado' => 'status-active', 'rechazado' => 'status-inactive', default => 'status-review' }; ?>
-                    <article class="portal-document-card">
+                    <article class="portal-document-card <?= $document->status === 'aprobado' ? 'portal-document-approved' : ($document->status === 'rechazado' ? 'portal-document-rejected' : ($document->status === 'en_revision' ? 'portal-document-review' : 'portal-document-missing')) ?>">
                         <div><strong><?= htmlspecialchars($document->name, ENT_QUOTES, 'UTF-8') ?></strong>
                             <?php if ($document->id): ?>
                                 <small>

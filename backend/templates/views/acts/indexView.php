@@ -51,7 +51,7 @@ $statusLabels = ['borrador' => 'Borrador', 'enviada' => 'En revisión', 'aprobad
                     <?php endforeach; ?>
                 </select>
             </label>
-            <button class="button button-secondary" type="submit">Filtrar</button>
+            <button class="button button-primary" type="submit">Filtrar</button>
             <a class="button button-secondary" href="<?= htmlspecialchars(URL . 'acts', ENT_QUOTES, 'UTF-8') ?>">Limpiar</a>
         </form>
         <div class="table-scroll">
@@ -115,7 +115,7 @@ $statusLabels = ['borrador' => 'Borrador', 'enviada' => 'En revisión', 'aprobad
                         <input type="hidden" name="csrf" value="<?= htmlspecialchars($d->csrfToken, ENT_QUOTES, 'UTF-8') ?>">
                         <input type="hidden" name="assignment_id" value="<?= (int) $d->selectedActa->group_subject_id ?>">
                         <input type="hidden" name="decision" value="aprobada">
-                        <button class="button button-primary" type="submit">Aprobar y cerrar acta</button>
+                        <button class="button button-success" type="submit">Aprobar y cerrar acta</button>
                     </form>
                     <form class="acta-return-form" method="post" action="<?= htmlspecialchars(URL . 'acts/decide', ENT_QUOTES, 'UTF-8') ?>">
                         <input type="hidden" name="csrf" value="<?= htmlspecialchars($d->csrfToken, ENT_QUOTES, 'UTF-8') ?>">
@@ -124,7 +124,7 @@ $statusLabels = ['borrador' => 'Borrador', 'enviada' => 'En revisión', 'aprobad
                         <label>Motivo para devolver al docente
                             <input name="observation" maxlength="500" required placeholder="Describe qué se debe corregir">
                         </label>
-                        <button class="button button-secondary" type="submit">Devolver para corrección</button>
+                        <button class="button button-warning" type="submit">Devolver para corrección</button>
                     </form>
                 </div>
             <?php elseif ($d->selectedActa->observation): ?>

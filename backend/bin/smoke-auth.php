@@ -1449,18 +1449,19 @@ try {
         'identifier' => $username,
         'password' => $password,
     ]);
-    if ($secondLogin['status'] !== 200 || !str_ends_with($secondLogin['url'], '/admin')) {
-        throw new RuntimeException('No se pudo iniciar la segunda sesión del mismo usuario.');
+    if ($secondLogin['status'] !== 200 || !str_ends_with($secondLogin['url'], '/auth') ||
+        !str_contains(
+            $secondLogin['body'],
+            'Esta cuenta ya está abierta o activa, debe esperar 20 minutos si dejó la sesión activa en otro lado'
+        )) {
+        throw new RuntimeException('El inicio de sesión concurrente no fue bloqueado con el mensaje esperado.');
     }
 
-    $replacedSession = requestPage($sessionPrimaryCurl, $baseUrl . '/admin');
-    if (!str_ends_with($replacedSession['url'], '/auth/expired?reason=other') ||
-        !str_contains($replacedSession['body'], 'La sesión se abrió en otro lugar')) {
-        throw new RuntimeException(sprintf(
-            'La sesión anterior no fue invalidada al iniciar sesión desde otro dispositivo (HTTP %d, %s).',
-            $replacedSession['status'],
-            $replacedSession['url']
-        ));
+    $primarySessionAfterDeniedLogin = requestPage($sessionPrimaryCurl, $baseUrl . '/admin');
+    if ($primarySessionAfterDeniedLogin['status'] !== 200 ||
+        !str_ends_with($primarySessionAfterDeniedLogin['url'], '/admin') ||
+        !str_contains($primarySessionAfterDeniedLogin['body'], 'Administración CEPTRI')) {
+        throw new RuntimeException('El inicio de sesión rechazado afectó la sesión que ya estaba activa.');
     }
 
     $expireSession = $pdo->prepare(
@@ -1470,7 +1471,7 @@ try {
         'last_activity' => time() - 1200,
         'user_id' => $userId,
     ]);
-    $expiredSession = requestPage($sessionCurl, $baseUrl . '/admin');
+    $expiredSession = requestPage($sessionPrimaryCurl, $baseUrl . '/admin');
     if (!str_ends_with($expiredSession['url'], '/auth/expired?reason=inactive') ||
         !str_contains($expiredSession['body'], 'Su sesión ha expirado por inactividad')) {
         throw new RuntimeException('Una sesión inactiva por 20 minutos no fue finalizada correctamente.');
@@ -1593,6 +1594,25 @@ try {
         $deleteFinanceUser->execute(['user_id' => $financeUserId]);
     }
     if ($studentId !== null) {
+        $accountCondition = 'account_id IN (
+            SELECT account.id
+            FROM ceptri_financial_accounts account
+            INNER JOIN ceptri_student_enrollments enrollment ON enrollment.id = account.enrollment_id
+            WHERE enrollment.student_id = :student_id
+        )';
+        foreach (['ceptri_financial_events', 'ceptri_financial_payments', 'ceptri_financial_charges'] as $table) {
+            $deleteFinancialChildren = $pdo->prepare(
+                'DELETE FROM ' . $table . ' WHERE ' . $accountCondition
+            );
+            $deleteFinancialChildren->execute(['student_id' => $studentId]);
+        }
+        $deleteFinancialAccounts = $pdo->prepare(
+            'DELETE FROM ceptri_financial_accounts
+             WHERE enrollment_id IN (
+                 SELECT id FROM ceptri_student_enrollments WHERE student_id = :student_id
+             )'
+        );
+        $deleteFinancialAccounts->execute(['student_id' => $studentId]);
         $deleteStudent = $pdo->prepare('DELETE FROM ceptri_students WHERE id = :student_id');
         $deleteStudent->execute(['student_id' => $studentId]);
     }

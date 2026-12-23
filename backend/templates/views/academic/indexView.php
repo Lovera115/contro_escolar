@@ -165,7 +165,7 @@
                                         <input type="hidden" name="csrf" value="<?= htmlspecialchars($d->csrfToken, ENT_QUOTES, 'UTF-8') ?>">
                                         <input type="hidden" name="id" value="<?= (int) $subject->group_subject_id ?>">
                                         <input type="hidden" name="group_id" value="<?= (int) $d->selectedGroup->id ?>">
-                                        <button class="button button-small button-secondary" type="submit">Quitar</button>
+                                        <button class="button button-small button-danger" type="submit">Quitar</button>
                                     </form>
                                 <?php endif; ?>
                             </td>
@@ -181,7 +181,7 @@
                                             <input type="hidden" name="start_time" value="<?= htmlspecialchars(substr($schedule->start_time, 0, 5), ENT_QUOTES, 'UTF-8') ?>">
                                             <input type="hidden" name="period_key" value="<?= htmlspecialchars($d->selectedGroup->period_key, ENT_QUOTES, 'UTF-8') ?>">
                                             <span><?= htmlspecialchars($dayLabels[(int) $schedule->day_of_week] ?? '', ENT_QUOTES, 'UTF-8') ?> <?= htmlspecialchars(substr($schedule->start_time, 0, 5) . '–' . substr($schedule->end_time, 0, 5), ENT_QUOTES, 'UTF-8') ?><?= $schedule->room ? ' · ' . htmlspecialchars($schedule->room, ENT_QUOTES, 'UTF-8') : '' ?></span>
-                                            <button class="button button-small button-secondary" type="submit" aria-label="Quitar sesión del horario">Quitar</button>
+                                            <button class="button button-small button-danger" type="submit" aria-label="Quitar sesión del horario">Quitar</button>
                                         </form>
                                     <?php endforeach; ?>
                                 </div>

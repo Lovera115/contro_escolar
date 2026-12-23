@@ -146,19 +146,38 @@ class studentsController extends Controller implements ControllerInterface
         $this->render();
     }
 
+    public function register()
+    {
+        $user = CeptriAccess::requirePermission('students.manage');
+        $this->setTitle('Registrar alumno · CEPTRI');
+        $this->setView('register');
+        $this->setData([
+            'user' => $user,
+            'moduleAccess' => CeptriAccess::moduleAccess($user),
+            'csrfToken' => CSRF_TOKEN,
+            'careers' => self::CAREERS,
+            'periodOptions' => $this->periodOptions(),
+            'defaultPeriod' => $this->currentPeriod(),
+            'flash' => $this->consumeFlash(),
+        ]);
+        $this->render();
+    }
+
     public function save()
     {
         $this->requirePostAndCsrf();
         $user = CeptriAccess::requirePermission('students.manage');
         $pdo = Db::connect(true);
         $studentId = filter_input(INPUT_POST, 'student_id', FILTER_VALIDATE_INT) ?: null;
+        $isNewStudent = $studentId === null;
         $registration = strtoupper(trim((string) ($_POST['matricula'] ?? '')));
         $fullName = trim((string) ($_POST['nombre_completo'] ?? ''));
         $email = trim((string) ($_POST['email'] ?? ''));
         $phone = trim((string) ($_POST['telefono'] ?? ''));
         $career = trim((string) ($_POST['carrera'] ?? ''));
         $studentStatus = (string) ($_POST['estado'] ?? 'activo');
-        $initialPeriod = trim((string) ($_POST['period_key'] ?? ''));
+        $periodValue = $_POST['period_key'] ?? null;
+        $initialPeriod = is_string($periodValue) ? trim($periodValue) : '';
 
         if (!preg_match('/\A[A-Z0-9][A-Z0-9-]{2,31}\z/', $registration)) {
             $this->fail('La matrícula debe tener entre 3 y 32 caracteres alfanuméricos o guiones.', $studentId);
@@ -243,10 +262,28 @@ class studentsController extends Controller implements ControllerInterface
                 $pdo->rollBack();
             }
             if ($exception instanceof DomainException) {
-                $this->fail($exception->getMessage(), $studentId);
+                $this->fail($exception->getMessage(), $isNewStudent ? null : $studentId);
             }
-            if ($exception instanceof PDOException && (string) $exception->getCode() === '23000') {
-                $this->fail('Ya existe un alumno con esa matrícula.', $studentId);
+            if ($exception instanceof PDOException && $this->isDuplicateKey($exception)) {
+                $this->fail(
+                    $isNewStudent
+                        ? 'La matrícula o la inscripción de ese cuatrimestre ya está registrada. Verifica los datos e inténtalo de nuevo.'
+                        : 'Ya existe un alumno con esa matrícula.',
+                    $isNewStudent ? null : $studentId
+                );
+            }
+            if ($exception instanceof PDOException) {
+                error_log(sprintf(
+                    'SISCOL student registration persistence failure (student_id=%s, period=%s, SQLSTATE=%s): %s',
+                    $isNewStudent ? 'new' : (string) $studentId,
+                    $initialPeriod,
+                    (string) $exception->getCode(),
+                    $exception->getMessage()
+                ));
+                $this->fail(
+                    'No se pudo completar el registro y la inscripción del alumno. Verifica el cuatrimestre e inténtalo nuevamente.',
+                    $isNewStudent ? null : $studentId
+                );
             }
             throw $exception;
         }
@@ -254,7 +291,9 @@ class studentsController extends Controller implements ControllerInterface
         $this->setFlash('success', $studentId && filter_input(INPUT_POST, 'student_id', FILTER_VALIDATE_INT)
             ? 'El expediente del alumno se actualizó correctamente.'
             : 'El alumno quedó registrado e inscrito al cuatrimestre seleccionado.');
-        Redirect::to('students?' . http_build_query($this->returnFiltersFromPost() + ['edit' => $studentId]));
+        Redirect::to($isNewStudent
+            ? 'students'
+            : 'students?' . http_build_query($this->returnFiltersFromPost() + ['edit' => $studentId]));
     }
 
     public function enroll()
@@ -262,9 +301,10 @@ class studentsController extends Controller implements ControllerInterface
         $this->requirePostAndCsrf();
         $user = CeptriAccess::requirePermission('students.manage');
         $studentId = filter_input(INPUT_POST, 'student_id', FILTER_VALIDATE_INT);
-        $period = trim((string) ($_POST['period_key'] ?? ''));
-        if (!$studentId || !$this->validPeriod($period)) {
-            $this->fail('Selecciona un alumno y un cuatrimestre válidos.', $studentId ?: null);
+        $periodValue = $_POST['period_key'] ?? null;
+        $period = is_string($periodValue) ? trim($periodValue) : '';
+        if (!is_int($studentId) || $studentId < 1 || !$this->validPeriod($period)) {
+            $this->fail('Selecciona un alumno y un cuatrimestre válidos.', is_int($studentId) && $studentId > 0 ? $studentId : null);
         }
 
         $pdo = Db::connect(true);
@@ -297,8 +337,18 @@ class studentsController extends Controller implements ControllerInterface
             if ($exception instanceof DomainException) {
                 $this->fail($exception->getMessage(), $studentId);
             }
-            if ($exception instanceof PDOException && (string) $exception->getCode() === '23000') {
+            if ($exception instanceof PDOException && $this->isDuplicateKey($exception)) {
                 $this->fail('El alumno ya tiene una inscripción registrada en ese cuatrimestre.', $studentId);
+            }
+            if ($exception instanceof PDOException) {
+                error_log(sprintf(
+                    'SISCOL student enrollment persistence failure (student_id=%d, period=%s, SQLSTATE=%s): %s',
+                    $studentId,
+                    $period,
+                    (string) $exception->getCode(),
+                    $exception->getMessage()
+                ));
+                $this->fail('No se pudo registrar la inscripción al cuatrimestre. Inténtalo nuevamente.', $studentId);
             }
             throw $exception;
         }
@@ -398,6 +448,11 @@ class studentsController extends Controller implements ControllerInterface
         return $year >= 2020 && $year <= (int) date('Y') + 5;
     }
 
+    private function isDuplicateKey(PDOException $exception): bool
+    {
+        return isset($exception->errorInfo[1]) && (int) $exception->errorInfo[1] === 1062;
+    }
+
     private function requirePostAndCsrf(): void
     {
         if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -428,6 +483,6 @@ class studentsController extends Controller implements ControllerInterface
     private function fail(string $message, ?int $studentId = null): void
     {
         $this->setFlash('error', $message);
-        Redirect::to($studentId ? 'students?edit=' . $studentId : 'students');
+        Redirect::to($studentId ? 'students?edit=' . $studentId : 'students/register');
     }
 }

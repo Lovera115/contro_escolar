@@ -29,7 +29,7 @@ $months = (array) $d->months;
             <h1>Administración de pagos y registro de alumnos</h1>
             <p>Consulta saldos por cuatrimestre, administra cargos y registra pagos con su soporte.</p>
         </div>
-        <?php if ($d->canManageStudents): ?><a class="button button-primary" href="<?= htmlspecialchars(URL . 'students', ENT_QUOTES, 'UTF-8') ?>">＋ Registrar alumno</a><?php endif; ?>
+        <?php if ($d->canManageStudents): ?><a class="button button-primary" href="<?= htmlspecialchars(URL . 'students/register', ENT_QUOTES, 'UTF-8') ?>">＋ Registrar alumno</a><?php endif; ?>
         <form method="post" action="<?= htmlspecialchars(URL . 'auth/logout', ENT_QUOTES, 'UTF-8') ?>">
             <input type="hidden" name="csrf" value="<?= htmlspecialchars($d->csrfToken, ENT_QUOTES, 'UTF-8') ?>">
             <button class="button button-secondary" type="submit">Cerrar sesión</button>
@@ -44,15 +44,14 @@ $months = (array) $d->months;
 
     <section class="finance-dashboard">
         <div class="finance-metrics">
-            <article class="finance-metric"><span class="finance-metric-icon finance-icon-students">▣</span><div><strong><?= (int) $d->statusCounts->todos ?></strong><small>CUENTAS CUATRIMESTRALES</small></div></article>
-            <article class="finance-metric"><span class="finance-metric-icon finance-icon-current">✓</span><div><strong><?= (int) $d->statusCounts->al_corriente ?></strong><small>AL CORRIENTE</small></div></article>
-            <article class="finance-metric"><span class="finance-metric-icon finance-icon-pending">◷</span><div><strong><?= (int) $d->statusCounts->pendiente ?></strong><small>PENDIENTES</small></div></article>
-            <article class="finance-metric"><span class="finance-metric-icon finance-icon-overdue">!</span><div><strong><?= (int) $d->statusCounts->vencido ?></strong><small>VENCIDOS</small></div></article>
+            <article class="finance-metric finance-metric-students"><span class="finance-metric-icon finance-icon-students">▣</span><div><strong><?= (int) $d->statusCounts->todos ?></strong><small>CUENTAS CUATRIMESTRALES</small></div></article>
+            <article class="finance-metric finance-metric-current"><span class="finance-metric-icon finance-icon-current">✓</span><div><strong><?= (int) $d->statusCounts->al_corriente ?></strong><small>AL CORRIENTE</small></div></article>
+            <article class="finance-metric finance-metric-overdue"><span class="finance-metric-icon finance-icon-overdue">!</span><div><strong><?= (int) $d->statusCounts->vencido ?></strong><small>VENCIDOS</small></div></article>
             <article class="finance-metric finance-metric-total"><span class="finance-metric-icon finance-icon-total">$</span><div><strong><?= $currency($d->totalBalance) ?></strong><small>SALDO TOTAL POR COBRAR</small></div></article>
         </div>
         <nav class="finance-status-tabs" aria-label="Filtrar por estado">
-            <?php foreach (['todos' => 'Todos', 'al_corriente' => 'Al corriente', 'adeudo' => 'Adeudo', 'pendiente' => 'Pendiente', 'vencido' => 'Vencido', 'baja' => 'Baja'] as $key => $label): ?>
-                <a class="<?= $d->statusFilter === $key ? 'finance-status-selected' : '' ?>" href="<?= htmlspecialchars($filterUrl($key), ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars($label, ENT_QUOTES, 'UTF-8') ?> <span><?= (int) $d->statusCounts->$key ?></span></a>
+            <?php foreach (['todos' => 'Todos', 'al_corriente' => 'Al corriente', 'adeudo' => 'Adeudo', 'vencido' => 'Vencido', 'baja' => 'Baja'] as $key => $label): ?>
+                <a class="finance-status-tab finance-status-tab-<?= htmlspecialchars($key, ENT_QUOTES, 'UTF-8') ?><?= $d->statusFilter === $key ? ' finance-status-selected' : '' ?>" href="<?= htmlspecialchars($filterUrl($key), ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars($label, ENT_QUOTES, 'UTF-8') ?> <span><?= (int) $d->statusCounts->$key ?></span></a>
             <?php endforeach; ?>
         </nav>
         <form class="finance-filter" method="get" action="<?= htmlspecialchars(URL . 'finance', ENT_QUOTES, 'UTF-8') ?>">
@@ -324,7 +323,7 @@ $months = (array) $d->months;
                         <input name="amount" id="finance-payment-amount" type="number" min="0.01" max="9999999999.99" step="0.01" required value="<?= htmlspecialchars($d->selectedPayment->amount ?? '', ENT_QUOTES, 'UTF-8') ?>">
                     </label>
                     <label>Fecha de pago
-                        <input name="paid_on" type="date" required value="<?= htmlspecialchars($d->selectedPayment->paid_on ?? date('Y-m-d'), ENT_QUOTES, 'UTF-8') ?>">
+                        <input name="paid_on" type="date" max="<?= htmlspecialchars(date('Y-m-d'), ENT_QUOTES, 'UTF-8') ?>" required value="<?= htmlspecialchars($d->selectedPayment->paid_on ?? date('Y-m-d'), ENT_QUOTES, 'UTF-8') ?>">
                     </label>
                     <label>Mes del pago
                         <select name="payment_month" required>
@@ -397,7 +396,7 @@ $months = (array) $d->months;
                                         <input type="hidden" name="account_id" value="<?= (int) $d->selectedAccount->id ?>">
                                         <input type="hidden" name="payment_id" value="<?= (int) $payment->id ?>">
                                         <input name="void_reason" maxlength="500" required placeholder="Motivo para anular">
-                                        <button class="button button-small button-secondary" type="submit">Anular</button>
+                                        <button class="button button-small button-danger" type="submit">Anular</button>
                                     </form>
                                 <?php endif; ?>
                             </td>

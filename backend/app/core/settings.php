@@ -97,14 +97,14 @@ define('BEE_COOKIE_DOMAIN'       , '');
 
 // Configuración de correos electrónicos
 define('PHPMAILER_EXCEPTIONS'    , true);                // Mantener activo para recibir excepciones en errores de Phpmailer
-define('PHPMAILER_SMTP'          , false);               // Activar uso de cuenta SMTP para envío de correos true o false
+define('PHPMAILER_SMTP'          , filter_var($_ENV['MAIL_SMTP_ENABLED'] ?? 'false', FILTER_VALIDATE_BOOLEAN)); // Activar SMTP mediante variables de entorno
 define('PHPMAILER_DEBUG'         , false);               // Solo activar si es necesario el log verboso para debug
-define('PHPMAILER_HOST'          , 'smtp.example.com');  // Dominio o servidor SMTP
+define('PHPMAILER_HOST'          , $_ENV['MAIL_HOST'] ?? 'smtp.gmail.com'); // Dominio o servidor SMTP
 define('PHPMAILER_AUTH'          , true);                // Autenticar con SMTP true o false
-define('PHPMAILER_USERNAME'      , 'user@example.com');  // Usuario de la cuenta
+define('PHPMAILER_USERNAME'      , ($_ENV['MAIL_USERNAME'] ?? '') !== '' ? $_ENV['MAIL_USERNAME'] : 'user@example.com');
 define('PHPMAILER_PASSWORD'      , $_ENV['MAIL_PASSWORD'] ?? '');
-define('PHPMAILER_SECURITY'      , 'tls');               // Tipo de seguridad, opciones tls o ssl
-define('PHPMAILER_PORT'          , '465');               // Puerto de conexión SMTP -- 587 hotmail -- 465 gmail
+define('PHPMAILER_SECURITY'      , $_ENV['MAIL_SECURITY'] ?? 'tls'); // Gmail: tls con 587 o ssl con 465
+define('PHPMAILER_PORT'          , $_ENV['MAIL_PORT'] ?? '587');
 define('PHPMAILER_TEMPLATE'      , 'emailTemplate');     // Plantilla por defecto de correo electrónico
 
 // Puerto y la URL del sitio
@@ -113,6 +113,7 @@ define('HOST'                    , $_SERVER['HTTP_HOST'] === 'localhost' ? (PREP
 define('REQUEST_URI'             , $_SERVER["REQUEST_URI"]);               // Parámetros y ruta requerida
 define('URL'                     , PROTOCOL . '://' . HOST . BASEPATH);    // URL del sitio
 define('CUR_PAGE'                , PROTOCOL . '://' . HOST . REQUEST_URI); // URL actual incluyendo parámetros get
+define('APP_BASE_URL'             , $_ENV['APP_URL'] ?? '');
 
 // Las rutas de directorios y archivos
 define('DS'                      , DIRECTORY_SEPARATOR);

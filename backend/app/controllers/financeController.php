@@ -2,7 +2,7 @@
 
 class financeController extends Controller implements ControllerInterface
 {
-    private const STATUSES = ['adeudo', 'al_corriente', 'pendiente', 'convenio', 'baja'];
+    private const STATUSES = ['adeudo', 'al_corriente', 'convenio', 'baja'];
     private const METHODS = ['efectivo', 'transferencia', 'tarjeta', 'deposito', 'otro'];
     private const MAX_RECEIPT_BYTES = 5242880;
     private const MONTHS = [
@@ -20,13 +20,13 @@ class financeController extends Controller implements ControllerInterface
     {
         $user = CeptriAccess::requirePermission('finance.view');
         $pdo = Db::connect(true);
-        $search = trim((string) ($_GET['q'] ?? ''));
-        $generation = trim((string) ($_GET['generation'] ?? 'todos'));
-        $period = trim((string) ($_GET['period'] ?? 'todos'));
-        $career = trim((string) ($_GET['career'] ?? 'todos'));
-        $month = trim((string) ($_GET['month'] ?? 'todos'));
-        $academicStatus = trim((string) ($_GET['academic_status'] ?? 'todos'));
-        $statusFilter = trim((string) ($_GET['status'] ?? 'todos'));
+        $search = mb_substr($this->queryString('q', ''), 0, 120);
+        $generation = $this->queryString('generation', 'todos');
+        $period = $this->queryString('period', 'todos');
+        $career = $this->queryString('career', 'todos');
+        $month = $this->queryString('month', 'todos');
+        $academicStatus = $this->queryString('academic_status', 'todos');
+        $statusFilter = $this->queryString('status', 'todos');
         $generationOptions = array_map('strval', $pdo->query(
             'SELECT DISTINCT generation_year FROM ceptri_students ORDER BY generation_year DESC'
         )->fetchAll(PDO::FETCH_COLUMN));
@@ -35,20 +35,19 @@ class financeController extends Controller implements ControllerInterface
             : CeptriAcademicCycle::startYearFromLabel($generation);
         if ($generation !== 'todos' &&
             ($generationStartYear === null || !in_array((string) $generationStartYear, $generationOptions, true))) {
-            $generation = 'todos';
-            $generationStartYear = null;
+            $this->invalidQueryParameter('generation');
         }
         if ($period !== 'todos' && !$this->validPeriod($period)) {
-            $period = 'todos';
+            $this->invalidQueryParameter('period');
         }
         if ($month !== 'todos' && !preg_match('/\A(?:[1-9]|1[0-2])\z/', $month)) {
-            $month = 'todos';
+            $this->invalidQueryParameter('month');
         }
         if (!in_array($academicStatus, ['todos', 'activo', 'baja', 'egresado'], true)) {
-            $academicStatus = 'todos';
+            $this->invalidQueryParameter('academic_status');
         }
         if (!in_array($statusFilter, ['todos', 'al_corriente', 'adeudo', 'pendiente', 'vencido', 'baja'], true)) {
-            $statusFilter = 'todos';
+            $this->invalidQueryParameter('status');
         }
 
         $conditions = [];
@@ -152,7 +151,7 @@ class financeController extends Controller implements ControllerInterface
         $accounts = $statusFilter === 'todos'
             ? $allAccounts
             : array_values(array_filter($allAccounts, static fn(array $account): bool => $account['display_status'] === $statusFilter));
-        $selectedId = filter_var($_GET['account_id'] ?? null, FILTER_VALIDATE_INT);
+        $selectedId = $this->queryPositiveInt('account_id');
 
         $selectedAccount = null;
         $charges = [];
@@ -216,7 +215,7 @@ class financeController extends Controller implements ControllerInterface
                 );
                 $chargesQuery->execute(['account_id' => $selectedId]);
                 $charges = $chargesQuery->fetchAll(PDO::FETCH_ASSOC);
-                $editChargeId = filter_var($_GET['edit_charge'] ?? null, FILTER_VALIDATE_INT);
+                $editChargeId = $this->queryPositiveInt('edit_charge');
                 if ($editChargeId) {
                     $editCharge = $pdo->prepare(
                         'SELECT id, concept, charge_month, base_amount, discount_amount, due_on
@@ -267,7 +266,7 @@ class financeController extends Controller implements ControllerInterface
                 $studentHistoryQuery->execute(['student_id' => (int) $selectedAccount['student_id']]);
                 $studentHistory = $studentHistoryQuery->fetchAll(PDO::FETCH_ASSOC);
 
-                $editPaymentId = filter_var($_GET['edit_payment'] ?? null, FILTER_VALIDATE_INT);
+                $editPaymentId = $this->queryPositiveInt('edit_payment');
                 if ($editPaymentId) {
                     $editQuery = $pdo->prepare(
                         "                        SELECT id, charge_id, folio, concept, amount, paid_on, payment_month, payment_method,
@@ -327,23 +326,308 @@ class financeController extends Controller implements ControllerInterface
         $this->render();
     }
 
+    public function reports()
+    {
+        $user = CeptriAccess::requirePermission('finance.reports.export');
+        $pdo = Db::connect(true);
+        $filters = $this->reportFilters();
+        $filterParameters = $this->reportFilterParameters($filters);
+
+        $paymentConditions = ["payment.status = 'registrado'"];
+        $paymentParameters = $filterParameters;
+        if ($filters['search'] !== '') {
+            $paymentConditions[] = '(student.nombre_completo LIKE :payment_name
+                OR student.matricula LIKE :payment_matricula
+                OR payment.folio LIKE :payment_folio
+                OR payment.movement_number LIKE :payment_movement
+                OR payment.payment_reference LIKE :payment_reference)';
+            $searchTerm = '%' . $filters['search'] . '%';
+            $paymentParameters += [
+                'payment_name' => $searchTerm,
+                'payment_matricula' => $searchTerm,
+                'payment_folio' => $searchTerm,
+                'payment_movement' => $searchTerm,
+                'payment_reference' => $searchTerm,
+            ];
+        }
+        if ($filters['month'] !== 'todos') {
+            $paymentConditions[] = 'payment.payment_month = :payment_month';
+            $paymentParameters['payment_month'] = (int) $filters['month'];
+        }
+        $paymentWhere = implode(' AND ', $paymentConditions);
+        $paymentQuery = $pdo->prepare(
+            "SELECT payment.id AS payment_id, payment.account_id, payment.folio, payment.concept,
+                    payment.amount, payment.paid_on, payment.payment_month, payment.payment_method,
+                    payment.payment_reference, student.id AS student_id, student.matricula,
+                    student.nombre_completo, student.carrera, student.generation_year,
+                    enrollment.period_key, academic_group.group_name
+             FROM ceptri_financial_payments payment
+             INNER JOIN ceptri_financial_accounts account ON account.id = payment.account_id
+             INNER JOIN ceptri_student_enrollments enrollment ON enrollment.id = account.enrollment_id
+             INNER JOIN ceptri_students student ON student.id = enrollment.student_id
+             LEFT JOIN (
+                SELECT assignment.enrollment_id, GROUP_CONCAT(DISTINCT grp.group_name ORDER BY grp.group_name SEPARATOR ', ') AS group_name
+                FROM ceptri_academic_student_subjects assignment
+                INNER JOIN ceptri_academic_group_subjects group_subject ON group_subject.id = assignment.group_subject_id
+                INNER JOIN ceptri_academic_groups grp ON grp.id = group_subject.group_id
+                GROUP BY assignment.enrollment_id
+             ) academic_group ON academic_group.enrollment_id = enrollment.id
+             WHERE {$paymentWhere}
+                AND (:period_enabled = 0 OR enrollment.period_key = :period_value)
+                AND (:generation_enabled = 0 OR student.generation_year = :generation_value)
+                AND (:career_enabled = 0 OR student.carrera = :career_value)
+                AND (:group_enabled = 0 OR EXISTS (
+                    SELECT 1 FROM ceptri_academic_student_subjects group_assignment
+                    INNER JOIN ceptri_academic_group_subjects selected_subject
+                        ON selected_subject.id = group_assignment.group_subject_id
+                    WHERE group_assignment.enrollment_id = enrollment.id
+                        AND selected_subject.group_id = :group_value
+                ))
+             ORDER BY payment.paid_on DESC, payment.id DESC
+             LIMIT 1000"
+        );
+        $paymentQuery->execute($paymentParameters);
+        $payments = $paymentQuery->fetchAll(PDO::FETCH_ASSOC);
+
+        $periods = $pdo->query(
+            'SELECT DISTINCT period_key FROM ceptri_student_enrollments ORDER BY period_key DESC'
+        )->fetchAll(PDO::FETCH_COLUMN);
+        $generations = $pdo->query(
+            'SELECT DISTINCT generation_year FROM ceptri_students ORDER BY generation_year DESC'
+        )->fetchAll(PDO::FETCH_COLUMN);
+        $careers = $pdo->query(
+            'SELECT DISTINCT carrera FROM ceptri_students ORDER BY carrera'
+        )->fetchAll(PDO::FETCH_COLUMN);
+        $groups = $pdo->query(
+            "SELECT DISTINCT grp.id, grp.group_name, grp.period_key, grp.career
+             FROM ceptri_academic_groups grp
+             INNER JOIN ceptri_academic_group_subjects group_subject ON group_subject.group_id = grp.id
+             INNER JOIN ceptri_academic_student_subjects assignment ON assignment.group_subject_id = group_subject.id
+             ORDER BY grp.period_key DESC, grp.career, grp.group_name"
+        )->fetchAll(PDO::FETCH_ASSOC);
+
+        $this->setTitle('Reportes PDF · CEPTRI');
+        $this->setView('reports');
+        $this->setData([
+            'user' => $user,
+            'moduleAccess' => CeptriAccess::moduleAccess($user),
+            'csrfToken' => CSRF_TOKEN,
+            'filters' => $filters,
+            'payments' => $payments,
+            'periods' => $periods,
+            'generations' => $generations,
+            'careers' => $careers,
+            'groups' => $groups,
+            'months' => self::MONTHS,
+            'flash' => $this->consumeFlash(),
+        ]);
+        $this->render();
+    }
+
+    public function payment_receipt_pdf()
+    {
+        CeptriAccess::requirePermission('finance.reports.export');
+        $paymentId = $this->queryPositiveInt('payment_id');
+        if ($paymentId === null) {
+            http_response_code(400);
+            exit('Selecciona un pago válido para generar el comprobante.');
+        }
+        $pdo = Db::connect(true);
+        $filters = $this->reportFilters();
+        $query = $pdo->prepare(
+            "SELECT payment.id, payment.folio, payment.concept, payment.amount, payment.paid_on,
+                    payment.payment_month, payment.payment_method, payment.movement_number,
+                    payment.payment_reference, payment.notes, student.matricula,
+                    student.nombre_completo, student.carrera, student.generation_year,
+                    enrollment.period_key, account.id AS account_id
+             FROM ceptri_financial_payments payment
+             INNER JOIN ceptri_financial_accounts account ON account.id = payment.account_id
+             INNER JOIN ceptri_student_enrollments enrollment ON enrollment.id = account.enrollment_id
+             INNER JOIN ceptri_students student ON student.id = enrollment.student_id
+             WHERE payment.id = :payment_id AND payment.status = 'registrado'
+                AND (:period_enabled = 0 OR enrollment.period_key = :period_value)
+                AND (:generation_enabled = 0 OR student.generation_year = :generation_value)
+                AND (:career_enabled = 0 OR student.carrera = :career_value)
+                AND (:month_enabled = 0 OR payment.payment_month = :month_value)
+                AND (:group_enabled = 0 OR EXISTS (
+                    SELECT 1 FROM ceptri_academic_student_subjects group_assignment
+                    INNER JOIN ceptri_academic_group_subjects selected_subject
+                        ON selected_subject.id = group_assignment.group_subject_id
+                    WHERE group_assignment.enrollment_id = enrollment.id
+                        AND selected_subject.group_id = :group_value
+                ))
+                AND (:search_enabled = 0 OR student.nombre_completo LIKE :search_name)
+                AND (:search_enabled_matricula = 0 OR student.matricula LIKE :search_matricula)
+                AND (:search_enabled_folio = 0 OR payment.folio LIKE :search_folio)
+                AND (:search_enabled_reference = 0 OR payment.payment_reference LIKE :search_reference)
+                AND (:search_enabled_movement = 0 OR payment.movement_number LIKE :search_movement)
+             LIMIT 1"
+        );
+        $searchTerm = $filters['search'] === '' ? null : '%' . $filters['search'] . '%';
+        $query->execute([
+            'payment_id' => $paymentId,
+            'period_enabled' => $filters['period'] === 'todos' ? 0 : 1,
+            'period_value' => $filters['period'] === 'todos' ? null : $filters['period'],
+            'generation_enabled' => $filters['generation'] === 'todos' ? 0 : 1,
+            'generation_value' => $filters['generation'] === 'todos' ? null : (int) $filters['generation'],
+            'career_enabled' => $filters['career'] === 'todos' ? 0 : 1,
+            'career_value' => $filters['career'] === 'todos' ? null : $filters['career'],
+            'group_enabled' => $filters['group'] === 'todos' ? 0 : 1,
+            'group_value' => $filters['group'] === 'todos' ? null : (int) $filters['group'],
+            'search_enabled' => $searchTerm === null ? 0 : 1,
+            'search_enabled_matricula' => $searchTerm === null ? 0 : 1,
+            'search_enabled_folio' => $searchTerm === null ? 0 : 1,
+            'search_enabled_reference' => $searchTerm === null ? 0 : 1,
+            'search_enabled_movement' => $searchTerm === null ? 0 : 1,
+            'search_name' => $searchTerm,
+            'search_matricula' => $searchTerm,
+            'search_folio' => $searchTerm,
+            'search_reference' => $searchTerm,
+            'search_movement' => $searchTerm,
+        ]);
+        $payment = $query->fetch(PDO::FETCH_ASSOC);
+        if (!$payment) {
+            http_response_code(404);
+            exit('El pago no existe o no corresponde a los filtros seleccionados.');
+        }
+        $this->streamFinancePdf(
+            $this->paymentReceiptHtml($payment),
+            'comprobante-' . (int) $payment['id'] . '.pdf',
+            'portrait'
+        );
+    }
+
+    public function report_list_pdf()
+    {
+        CeptriAccess::requirePermission('finance.reports.export');
+        $pdo = Db::connect(true);
+        $filters = $this->reportFilters();
+        $parameters = $this->reportFilterParameters($filters);
+        $conditions = [];
+        if ($filters['search'] !== '') {
+            $conditions[] = '(student.nombre_completo LIKE :list_name OR student.matricula LIKE :list_matricula
+                OR EXISTS (
+                    SELECT 1 FROM ceptri_financial_payments search_payment
+                    WHERE search_payment.account_id = account.id
+                        AND (search_payment.folio LIKE :list_folio
+                            OR search_payment.payment_reference LIKE :list_reference)
+                ))';
+            $searchTerm = '%' . $filters['search'] . '%';
+            $parameters['list_name'] = $searchTerm;
+            $parameters['list_matricula'] = $searchTerm;
+            $parameters['list_folio'] = $searchTerm;
+            $parameters['list_reference'] = $searchTerm;
+        }
+        if ($filters['month'] !== 'todos') {
+            $conditions[] = '(
+                EXISTS (SELECT 1 FROM ceptri_financial_charges month_charge
+                    WHERE month_charge.account_id = account.id
+                        AND COALESCE(month_charge.charge_month, MONTH(month_charge.due_on)) = :list_charge_month)
+                OR EXISTS (SELECT 1 FROM ceptri_financial_payments month_payment
+                    WHERE month_payment.account_id = account.id AND month_payment.status = \'registrado\'
+                        AND month_payment.payment_month = :list_payment_month)
+            )';
+            $parameters['list_charge_month'] = (int) $filters['month'];
+            $parameters['list_payment_month'] = (int) $filters['month'];
+        }
+        $where = $conditions ? 'WHERE ' . implode(' AND ', $conditions) : 'WHERE 1 = 1';
+        $listQuery = $pdo->prepare(
+            "SELECT student.matricula, student.nombre_completo, student.carrera,
+                    student.estado AS academic_status, student.generation_year,
+                    enrollment.period_key, account.id AS account_id, account.status AS account_status,
+                    account.amount_due, COALESCE(pay.total_paid, 0) AS total_paid,
+                    COALESCE(pay.payment_count, 0) AS payment_count,
+                    GREATEST(account.amount_due - COALESCE(pay.total_paid, 0), 0) AS balance,
+                    COALESCE(academic_group.group_name, 'Sin grupo asignado') AS group_name,
+                    EXISTS (
+                        SELECT 1 FROM ceptri_financial_charges activity_charge
+                        WHERE activity_charge.account_id = account.id
+                    ) AS has_financial_charges,
+                    EXISTS (
+                        SELECT 1 FROM ceptri_financial_charges overdue
+                        LEFT JOIN (
+                            SELECT charge_id, SUM(amount) AS paid FROM ceptri_financial_payments
+                            WHERE status = 'registrado' AND charge_id IS NOT NULL GROUP BY charge_id
+                        ) charge_pay ON charge_pay.charge_id = overdue.id
+                        WHERE overdue.account_id = account.id AND overdue.due_on < CURRENT_DATE
+                            AND overdue.base_amount - overdue.discount_amount > COALESCE(charge_pay.paid, 0)
+                    ) AS has_overdue_charge
+             FROM ceptri_student_enrollments enrollment
+             INNER JOIN ceptri_students student ON student.id = enrollment.student_id
+             LEFT JOIN ceptri_financial_accounts account ON account.enrollment_id = enrollment.id
+             LEFT JOIN (
+                SELECT account_id, SUM(amount) AS total_paid, COUNT(*) AS payment_count
+                FROM ceptri_financial_payments WHERE status = 'registrado' GROUP BY account_id
+             ) pay ON pay.account_id = account.id
+             LEFT JOIN (
+                SELECT assignment.enrollment_id,
+                    GROUP_CONCAT(DISTINCT grp.group_name ORDER BY grp.group_name SEPARATOR ', ') AS group_name
+                FROM ceptri_academic_student_subjects assignment
+                INNER JOIN ceptri_academic_group_subjects group_subject ON group_subject.id = assignment.group_subject_id
+                INNER JOIN ceptri_academic_groups grp ON grp.id = group_subject.group_id
+                GROUP BY assignment.enrollment_id
+             ) academic_group ON academic_group.enrollment_id = enrollment.id
+             {$where}
+                AND (:period_enabled = 0 OR enrollment.period_key = :period_value)
+                AND (:generation_enabled = 0 OR student.generation_year = :generation_value)
+                AND (:career_enabled = 0 OR student.carrera = :career_value)
+                AND (:group_enabled = 0 OR EXISTS (
+                    SELECT 1 FROM ceptri_academic_student_subjects group_assignment
+                    INNER JOIN ceptri_academic_group_subjects selected_subject
+                        ON selected_subject.id = group_assignment.group_subject_id
+                    WHERE group_assignment.enrollment_id = enrollment.id
+                        AND selected_subject.group_id = :group_value
+                ))
+             ORDER BY enrollment.period_key DESC, student.carrera, student.nombre_completo
+                "
+        );
+        $listQuery->execute($parameters);
+        $rows = $listQuery->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$row) {
+            $row['display_status'] = $row['account_id'] === null
+                ? 'sin_cuenta'
+                : $this->displayStatus([
+                    'status' => $row['account_status'],
+                    'amount_due' => $row['amount_due'],
+                    'balance' => $row['balance'],
+                    'payment_count' => $row['payment_count'],
+                    'has_financial_charges' => $row['has_financial_charges'],
+                    'has_overdue_charge' => $row['has_overdue_charge'],
+                ]);
+        }
+        unset($row);
+        $groupLabel = null;
+        if ($filters['group'] !== 'todos') {
+            $groupQuery = $pdo->prepare('SELECT group_name FROM ceptri_academic_groups WHERE id = :id');
+            $groupQuery->execute(['id' => (int) $filters['group']]);
+            $groupLabel = $groupQuery->fetchColumn() ?: null;
+        }
+        $this->streamFinancePdf(
+            $this->reportListHtml($rows, $filters, $groupLabel),
+            'listado-academico-financiero-' . date('Ymd-His') . '.pdf',
+            'landscape'
+        );
+    }
+
     public function save_account()
     {
         $this->requirePostAndCsrf();
         $user = CeptriAccess::requirePermission('finance.payments.edit');
-        $accountId = filter_input(INPUT_POST, 'account_id', FILTER_VALIDATE_INT);
-        $amountDue = $this->moneyToCents((string) ($_POST['amount_due'] ?? ''));
-        $status = (string) ($_POST['status'] ?? '');
-        $statusNote = trim((string) ($_POST['status_note'] ?? ''));
-        if (!$accountId || $amountDue === null || !in_array($status, self::STATUSES, true) ||
+        $accountId = $this->postPositiveInt('account_id');
+        $amountInput = $this->postString('amount_due');
+        $amountDue = $amountInput === null ? null : $this->moneyToCents($amountInput);
+        $status = $this->postString('status');
+        $statusNote = $this->postString('status_note', '');
+        if ($accountId === null || $amountDue === null || $status === null ||
+            $statusNote === null || !in_array($status, self::STATUSES, true) ||
             mb_strlen($statusNote) > 500 ||
             ($status === 'convenio' && $statusNote === '')) {
-            $this->fail('Revisa el saldo, el estado y la nota del estado de cuenta.', $accountId ?: null);
+            $this->fail('Revisa el saldo, el estado y la nota del estado de cuenta.', $accountId);
         }
 
         $pdo = Db::connect(true);
-        $pdo->beginTransaction();
         try {
+            $pdo->beginTransaction();
             $account = $this->lockAccount($pdo, $accountId);
             if (!$account) {
                 throw new DomainException('No se encontró la cuenta del cuatrimestre seleccionado.');
@@ -367,7 +651,7 @@ class financeController extends Controller implements ControllerInterface
                  SET amount_due = :amount_due, status = :status, status_note = :status_note, updated_by = :updated_by
                  WHERE id = :id'
             );
-            $update->execute([
+            $this->executeTyped($update, [
                 'amount_due' => $this->centsToMoney($amountDue),
                 'status' => $status,
                 'status_note' => $statusNote !== '' ? $statusNote : null,
@@ -387,6 +671,9 @@ class financeController extends Controller implements ControllerInterface
             if ($exception instanceof DomainException) {
                 $this->fail($exception->getMessage(), $accountId);
             }
+            if ($exception instanceof PDOException) {
+                $this->handleFinancePersistenceFailure($exception, 'No se pudo actualizar el estado de cuenta.', $accountId);
+            }
             throw $exception;
         }
 
@@ -398,23 +685,29 @@ class financeController extends Controller implements ControllerInterface
     {
         $this->requirePostAndCsrf();
         $user = CeptriAccess::requirePermission('finance.payments.edit');
-        $accountId = filter_input(INPUT_POST, 'account_id', FILTER_VALIDATE_INT);
-        $chargeId = filter_input(INPUT_POST, 'charge_id', FILTER_VALIDATE_INT) ?: null;
-        $concept = trim((string) ($_POST['charge_concept'] ?? ''));
-        $baseCents = $this->moneyToCents(trim((string) ($_POST['base_amount'] ?? '')));
-        $discountCents = $this->moneyToCents(trim((string) ($_POST['discount_amount'] ?? '0')));
-        $dueOn = trim((string) ($_POST['due_on'] ?? ''));
-        $chargeMonth = filter_var($_POST['charge_month'] ?? null, FILTER_VALIDATE_INT);
-        if (!$accountId || $concept === '' || mb_strlen($concept) > 120 ||
+        $accountId = $this->postPositiveInt('account_id');
+        $chargeIdInput = $this->postString('charge_id', '');
+        $chargeId = $chargeIdInput === '' ? null : $this->positiveInt($chargeIdInput);
+        $concept = $this->postString('charge_concept');
+        $baseInput = $this->postString('base_amount');
+        $discountInput = $this->postString('discount_amount', '0');
+        $dueOn = $this->postString('due_on', '');
+        $baseCents = $baseInput === null ? null : $this->moneyToCents($baseInput);
+        $discountCents = $discountInput === null ? null : $this->moneyToCents($discountInput);
+        $chargeMonth = $this->postPositiveInt('charge_month');
+        if ($accountId === null ||
+            ($chargeIdInput !== '' && $chargeId === null) ||
+            $concept === null || $concept === '' || mb_strlen($concept) > 120 ||
             !is_int($baseCents) || !is_int($discountCents) || $baseCents <= 0 ||
-            $discountCents > $baseCents || !is_int($chargeMonth) || !isset(self::MONTHS[$chargeMonth]) ||
+            $discountCents > $baseCents || $chargeMonth === null || !isset(self::MONTHS[$chargeMonth]) ||
+            $dueOn === null ||
             ($dueOn !== '' && !$this->validDate($dueOn))) {
-            $this->fail('Revisa concepto, mes, monto base, descuento y fecha de vencimiento.', $accountId ?: null);
+            $this->fail('Revisa concepto, mes, monto base, descuento y fecha de vencimiento.', $accountId);
         }
 
         $pdo = Db::connect(true);
-        $pdo->beginTransaction();
         try {
+            $pdo->beginTransaction();
             $account = $this->lockAccount($pdo, $accountId);
             if (!$account) {
                 throw new DomainException('No se encontró la cuenta del cuatrimestre seleccionado.');
@@ -457,14 +750,14 @@ class financeController extends Controller implements ControllerInterface
                          due_on = :due_on, updated_by = :updated_by
                      WHERE id = :id AND account_id = :account_id'
                 );
-                $save->execute($values + ['id' => $chargeId, 'account_id' => $accountId]);
+                $this->executeTyped($save, $values + ['id' => $chargeId, 'account_id' => $accountId]);
             } else {
                 $save = $pdo->prepare(
                     'INSERT INTO ceptri_financial_charges
                         (account_id, concept, charge_month, base_amount, discount_amount, due_on, created_by, updated_by)
                      VALUES (:account_id, :concept, :charge_month, :base_amount, :discount_amount, :due_on, :created_by, :updated_by)'
                 );
-                $save->execute($values + ['account_id' => $accountId, 'created_by' => (int) $user['id']]);
+                $this->executeTyped($save, $values + ['account_id' => $accountId, 'created_by' => (int) $user['id']]);
                 $chargeId = (int) $pdo->lastInsertId();
             }
 
@@ -489,6 +782,9 @@ class financeController extends Controller implements ControllerInterface
             if ($exception instanceof DomainException) {
                 $this->fail($exception->getMessage(), $accountId);
             }
+            if ($exception instanceof PDOException) {
+                $this->handleFinancePersistenceFailure($exception, 'No se pudo guardar el concepto de cobro.', $accountId);
+            }
             throw $exception;
         }
 
@@ -500,16 +796,19 @@ class financeController extends Controller implements ControllerInterface
     {
         $this->requirePostAndCsrf();
         $user = CeptriAccess::requirePermission('finance.payments.register');
-        $accountId = filter_input(INPUT_POST, 'account_id', FILTER_VALIDATE_INT);
+        $accountId = $this->postPositiveInt('account_id');
         $data = $this->paymentDataFromPost();
-        if (!$accountId || !$this->validPaymentData($data)) {
-            $this->fail('Completa correctamente folio, concepto, importe, fecha, método y referencia.', $accountId ?: null);
+        if ($accountId === null || !$this->validPaymentData($data)) {
+            $this->fail('Completa correctamente folio, concepto, importe, fecha, método y referencia.', $accountId);
+        }
+        if ($this->paymentDateIsInFuture($data['paid_on'])) {
+            $this->fail('No se puede registrar un pago con fecha posterior al día actual.', $accountId);
         }
         $receipt = $this->storeReceiptUpload();
 
         $pdo = Db::connect(true);
-        $pdo->beginTransaction();
         try {
+            $pdo->beginTransaction();
             $account = $this->lockAccount($pdo, $accountId);
             if (!$account) {
                 throw new DomainException('No se encontró la cuenta del cuatrimestre seleccionado.');
@@ -524,7 +823,7 @@ class financeController extends Controller implements ControllerInterface
                     (:account_id, :charge_id, :folio, :concept, :amount, :paid_on, :payment_month, :payment_method, :movement_number, :payment_reference,
                      :notes, :receipt_file_key, :receipt_original_name, :receipt_file_size, :created_by, :updated_by)"
             );
-            $insert->execute($this->paymentParameters($data) + [
+            $this->executeTyped($insert, $this->paymentParameters($data) + [
                 'account_id' => $accountId,
                 'receipt_file_key' => $receipt['file_key'] ?? null,
                 'receipt_original_name' => $receipt['original_name'] ?? null,
@@ -544,8 +843,11 @@ class financeController extends Controller implements ControllerInterface
             if ($exception instanceof DomainException) {
                 $this->fail($exception->getMessage(), $accountId);
             }
-            if ($exception instanceof PDOException && (string) $exception->getCode() === '23000') {
+            if ($exception instanceof PDOException && $this->isDuplicateKey($exception)) {
                 $this->fail('Ese folio de pago ya está registrado. Verifica el folio antes de continuar.', $accountId);
+            }
+            if ($exception instanceof PDOException) {
+                $this->handleFinancePersistenceFailure($exception, 'No se pudo registrar el pago.', $accountId);
             }
             throw $exception;
         }
@@ -561,17 +863,20 @@ class financeController extends Controller implements ControllerInterface
     {
         $this->requirePostAndCsrf();
         $user = CeptriAccess::requirePermission('finance.payments.edit');
-        $accountId = filter_input(INPUT_POST, 'account_id', FILTER_VALIDATE_INT);
-        $paymentId = filter_input(INPUT_POST, 'payment_id', FILTER_VALIDATE_INT);
+        $accountId = $this->postPositiveInt('account_id');
+        $paymentId = $this->postPositiveInt('payment_id');
         $data = $this->paymentDataFromPost();
-        if (!$accountId || !$paymentId || !$this->validPaymentData($data)) {
-            $this->fail('Revisa los datos del pago que intentas corregir.', $accountId ?: null);
+        if ($accountId === null || $paymentId === null || !$this->validPaymentData($data)) {
+            $this->fail('Revisa los datos del pago que intentas corregir.', $accountId);
+        }
+        if ($this->paymentDateIsInFuture($data['paid_on'])) {
+            $this->fail('No se puede registrar un pago con fecha posterior al día actual.', $accountId);
         }
 
         $pdo = Db::connect(true);
         $receipt = null;
-        $pdo->beginTransaction();
         try {
+            $pdo->beginTransaction();
             $account = $this->lockAccount($pdo, $accountId);
             $lockPayment = $pdo->prepare(
                 "SELECT id, charge_id, folio, concept, amount, paid_on, payment_month, payment_method, movement_number,
@@ -616,7 +921,7 @@ class financeController extends Controller implements ControllerInterface
                 'receipt_original_name' => $receipt['original_name'],
                 'receipt_file_size' => $receipt['file_size'],
             ];
-            $update->execute($this->paymentParameters($data) + [
+            $this->executeTyped($update, $this->paymentParameters($data) + [
                 'charge_id' => $data['charge_id'],
             ] + $receiptParameters + [
                 'updated_by' => (int) $user['id'],
@@ -642,8 +947,11 @@ class financeController extends Controller implements ControllerInterface
             if ($exception instanceof DomainException) {
                 $this->fail($exception->getMessage(), $accountId);
             }
-            if ($exception instanceof PDOException && (string) $exception->getCode() === '23000') {
+            if ($exception instanceof PDOException && $this->isDuplicateKey($exception)) {
                 $this->fail('Ese folio de pago ya está asignado a otro registro.', $accountId);
+            }
+            if ($exception instanceof PDOException) {
+                $this->handleFinancePersistenceFailure($exception, 'No se pudo actualizar el pago.', $accountId);
             }
             throw $exception;
         }
@@ -661,8 +969,8 @@ class financeController extends Controller implements ControllerInterface
     public function receipt_file()
     {
         CeptriAccess::requirePermission('finance.view');
-        $paymentId = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);
-        if (!$paymentId) {
+        $paymentId = $this->queryPositiveInt('id');
+        if ($paymentId === null) {
             http_response_code(400);
             exit('Selecciona un comprobante válido.');
         }
@@ -696,16 +1004,17 @@ class financeController extends Controller implements ControllerInterface
     {
         $this->requirePostAndCsrf();
         $user = CeptriAccess::requirePermission('finance.payments.void');
-        $accountId = filter_input(INPUT_POST, 'account_id', FILTER_VALIDATE_INT);
-        $paymentId = filter_input(INPUT_POST, 'payment_id', FILTER_VALIDATE_INT);
-        $reason = trim((string) ($_POST['void_reason'] ?? ''));
-        if (!$accountId || !$paymentId || $reason === '' || mb_strlen($reason) > 500) {
-            $this->fail('Escribe un motivo de anulación de hasta 500 caracteres.', $accountId ?: null);
+        $accountId = $this->postPositiveInt('account_id');
+        $paymentId = $this->postPositiveInt('payment_id');
+        $reason = $this->postString('void_reason');
+        if ($accountId === null || $paymentId === null ||
+            $reason === null || $reason === '' || mb_strlen($reason) > 500) {
+            $this->fail('Escribe un motivo de anulación de hasta 500 caracteres.', $accountId);
         }
 
         $pdo = Db::connect(true);
-        $pdo->beginTransaction();
         try {
+            $pdo->beginTransaction();
             $account = $this->lockAccount($pdo, $accountId);
             $lockPayment = $pdo->prepare(
                 "SELECT id, folio, concept, amount, paid_on, payment_month, payment_method, payment_reference, notes
@@ -724,7 +1033,7 @@ class financeController extends Controller implements ControllerInterface
                      voided_at = CURRENT_TIMESTAMP, updated_by = :updated_by
                  WHERE id = :id AND account_id = :account_id"
             );
-            $void->execute([
+            $this->executeTyped($void, [
                 'reason' => $reason,
                 'voided_by' => (int) $user['id'],
                 'updated_by' => (int) $user['id'],
@@ -749,6 +1058,9 @@ class financeController extends Controller implements ControllerInterface
             if ($exception instanceof DomainException) {
                 $this->fail($exception->getMessage(), $accountId);
             }
+            if ($exception instanceof PDOException) {
+                $this->handleFinancePersistenceFailure($exception, 'No se pudo anular el pago.', $accountId);
+            }
             throw $exception;
         }
 
@@ -759,8 +1071,8 @@ class financeController extends Controller implements ControllerInterface
     public function history_pdf()
     {
         $user = CeptriAccess::requirePermission('finance.reports.export');
-        $studentId = filter_input(INPUT_GET, 'student_id', FILTER_VALIDATE_INT);
-        if (!$studentId) {
+        $studentId = $this->queryPositiveInt('student_id');
+        if ($studentId === null) {
             http_response_code(400);
             exit('Selecciona un alumno válido para descargar su historial.');
         }
@@ -828,6 +1140,25 @@ class financeController extends Controller implements ControllerInterface
         $pdf->loadHtml($html, 'UTF-8');
         $pdf->setPaper('letter', 'landscape');
         $pdf->render();
+        $canvas = $pdf->getCanvas();
+        $font = $pdf->getFontMetrics()->getFont('DejaVu Sans', 'normal');
+        $footerY = $canvas->get_height() - 24;
+        $canvas->page_text(
+            30,
+            $footerY,
+            'CEPTRI · TRIJAEM | Emitido: ' . date('d/m/Y H:i'),
+            $font,
+            7,
+            [0.28, 0.34, 0.42]
+        );
+        $canvas->page_text(
+            $canvas->get_width() - 120,
+            $footerY,
+            'Página {PAGE_NUM} de {PAGE_COUNT}',
+            $font,
+            7,
+            [0.28, 0.34, 0.42]
+        );
         header('Content-Type: application/pdf');
         header('Cache-Control: private, no-store, max-age=0');
         header('X-Content-Type-Options: nosniff');
@@ -835,39 +1166,214 @@ class financeController extends Controller implements ControllerInterface
         echo $pdf->output();
     }
 
+    private function reportFilters(): array
+    {
+        $filters = [
+            'search' => mb_substr($this->queryString('q', ''), 0, 120),
+            'period' => $this->queryString('period', 'todos'),
+            'generation' => $this->queryString('generation', 'todos'),
+            'career' => $this->queryString('career', 'todos'),
+            'group' => $this->queryString('group', 'todos'),
+            'month' => $this->queryString('month', 'todos'),
+        ];
+        if ($filters['period'] !== 'todos' && !$this->validPeriod($filters['period'])) {
+            $this->invalidQueryParameter('period');
+        }
+        if ($filters['generation'] !== 'todos' &&
+            preg_match('/\A20[0-9]{2}\z/', $filters['generation']) !== 1) {
+            $this->invalidQueryParameter('generation');
+        }
+        if ($filters['month'] !== 'todos' &&
+            preg_match('/\A(?:[1-9]|1[0-2])\z/', $filters['month']) !== 1) {
+            $this->invalidQueryParameter('month');
+        }
+        if ($filters['group'] !== 'todos' &&
+            $this->positiveInt($filters['group']) === null) {
+            $this->invalidQueryParameter('group');
+        }
+        if (mb_strlen($filters['career']) > 200) {
+            $this->invalidQueryParameter('career');
+        }
+        return $filters;
+    }
+
+    private function reportFilterParameters(array $filters): array
+    {
+        return [
+            'period_enabled' => $filters['period'] === 'todos' ? 0 : 1,
+            'period_value' => $filters['period'] === 'todos' ? null : $filters['period'],
+            'generation_enabled' => $filters['generation'] === 'todos' ? 0 : 1,
+            'generation_value' => $filters['generation'] === 'todos' ? null : (int) $filters['generation'],
+            'career_enabled' => $filters['career'] === 'todos' ? 0 : 1,
+            'career_value' => $filters['career'] === 'todos' ? null : $filters['career'],
+            'group_enabled' => $filters['group'] === 'todos' ? 0 : 1,
+            'group_value' => $filters['group'] === 'todos' ? null : (int) $filters['group'],
+        ];
+    }
+
+    private function streamFinancePdf(string $html, string $filename, string $orientation): never
+    {
+        if (!class_exists(\Dompdf\Dompdf::class)) {
+            throw new RuntimeException('Dompdf no está disponible; ejecuta composer install en backend/app.');
+        }
+        $pdf = new \Dompdf\Dompdf();
+        $pdf->loadHtml($html, 'UTF-8');
+        $pdf->setPaper('letter', $orientation);
+        $pdf->render();
+        header('Content-Type: application/pdf');
+        header('Cache-Control: private, no-store, max-age=0');
+        header('X-Content-Type-Options: nosniff');
+        header('Content-Disposition: attachment; filename="' . $filename . '"');
+        echo $pdf->output();
+        exit;
+    }
+
+    private function pdfHeader(string $title, string $subtitle): string
+    {
+        $logoPath = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'assets' .
+            DIRECTORY_SEPARATOR . 'images' . DIRECTORY_SEPARATOR . 'ceptri-isotipo.jpg';
+        $logo = '';
+        if (is_file($logoPath)) {
+            $logoContents = file_get_contents($logoPath);
+            if ($logoContents === false) {
+                throw new RuntimeException('No se pudo leer el logotipo institucional para el reporte PDF.');
+            }
+            $logo = '<img class="logo" src="data:image/jpeg;base64,' . base64_encode($logoContents) . '">';
+        }
+        return '<header>' . $logo . '<div><strong>CEPTRI</strong><span>Centro de Formación y Profesionalización · TRIJAEEM</span>' .
+            '<h1>' . $this->escape($title) . '</h1><p>' . $this->escape($subtitle) . '</p></div></header>';
+    }
+
+    private function paymentReceiptHtml(array $payment): string
+    {
+        $month = self::MONTHS[(int) $payment['payment_month']] ?? '—';
+        $fields = [
+            'Folio' => $payment['folio'],
+            'Alumno' => $payment['nombre_completo'],
+            'Matrícula' => $payment['matricula'],
+            'Carrera' => $payment['carrera'],
+            'Generación' => CeptriAcademicCycle::label((int) $payment['generation_year']),
+            'Cuatrimestre' => $payment['period_key'],
+            'Concepto' => $payment['concept'],
+            'Mes del pago' => $month,
+            'Fecha de pago' => date('d/m/Y', strtotime((string) $payment['paid_on'])),
+            'Método' => ucfirst((string) $payment['payment_method']),
+            'Número de movimiento' => $payment['movement_number'],
+            'Referencia' => $payment['payment_reference'],
+        ];
+        $rows = '';
+        foreach ($fields as $label => $value) {
+            $rows .= '<tr><th>' . $this->escape($label) . '</th><td>' .
+                $this->escape((string) $value) . '</td></tr>';
+        }
+        $notes = trim((string) ($payment['notes'] ?? ''));
+        if ($notes !== '') {
+            $rows .= '<tr><th>Notas</th><td>' . $this->escape($notes) . '</td></tr>';
+        }
+        return '<!doctype html><html lang="es"><meta charset="utf-8"><style>' . $this->pdfStyles() .
+            '</style><body>' . $this->pdfHeader('Comprobante de pago', 'Documento informativo · Emitido ' . date('d/m/Y H:i')) .
+            '<div class="amount">Importe recibido: $' . number_format((float) $payment['amount'], 2) . ' MXN</div>' .
+            '<table class="receipt">' . $rows . '</table><footer>CEPTRI · Conserva este comprobante para cualquier aclaración.</footer></body></html>';
+    }
+
+    private function reportListHtml(array $rows, array $filters, ?string $groupLabel): string
+    {
+        $statusLabels = [
+            'al_corriente' => 'Al corriente', 'adeudo' => 'Adeudo',
+            'pendiente' => 'Pendiente', 'vencido' => 'Vencido', 'baja' => 'Baja',
+            'sin_cuenta' => 'Sin cuenta',
+        ];
+        $body = '';
+        foreach ($rows as $row) {
+            $body .= '<tr><td>' . $this->escape((string) $row['matricula']) . '</td><td>' .
+                $this->escape((string) $row['nombre_completo']) . '</td><td>' .
+                $this->escape((string) $row['carrera']) . '</td><td>' .
+                $this->escape((string) $row['group_name']) . '</td><td>' .
+                $this->escape((string) $row['period_key']) . '</td><td>' .
+                $this->escape(ucfirst((string) $row['academic_status'])) . '</td><td>' .
+                $this->escape($statusLabels[$row['display_status']] ?? 'Adeudo') . '</td><td>' .
+                ($row['account_id'] === null ? '—' : '$' . number_format((float) ($row['total_paid'] ?? 0), 2)) . '</td><td>' .
+                ($row['account_id'] === null ? '—' : '$' . number_format((float) ($row['balance'] ?? 0), 2)) . '</td></tr>';
+        }
+        if ($body === '') {
+            $body = '<tr><td colspan="9" class="empty">No se encontraron alumnos con los filtros seleccionados.</td></tr>';
+        }
+        $filterSummary = [];
+        if ($filters['period'] !== 'todos') {
+            $filterSummary[] = 'Cuatrimestre: ' . $filters['period'];
+        }
+        if ($filters['generation'] !== 'todos') {
+            $filterSummary[] = 'Generación: ' . CeptriAcademicCycle::label((int) $filters['generation']);
+        }
+        if ($filters['career'] !== 'todos') {
+            $filterSummary[] = 'Carrera: ' . $filters['career'];
+        }
+        if ($filters['group'] !== 'todos') {
+            $filterSummary[] = 'Grupo: ' . ($groupLabel ?? $filters['group']);
+        }
+        if ($filters['month'] !== 'todos') {
+            $filterSummary[] = 'Mes: ' . (self::MONTHS[(int) $filters['month']] ?? $filters['month']);
+        }
+        if ($filters['search'] !== '') {
+            $filterSummary[] = 'Búsqueda: ' . $filters['search'];
+        }
+        return '<!doctype html><html lang="es"><meta charset="utf-8"><style>' . $this->pdfStyles() .
+            '</style><body>' . $this->pdfHeader('Listado académico y financiero', $filterSummary ? implode(' · ', $filterSummary) : 'Todos los registros') .
+            '<p class="issued">Fecha de emisión: ' . date('d/m/Y H:i') . ' · Registros: ' . count($rows) . '</p>' .
+            '<table><thead><tr><th>Matrícula</th><th>Alumno</th><th>Carrera</th><th>Grupo</th><th>Cuatrimestre</th><th>Estado académico</th><th>Estado de cuenta</th><th>Total pagado</th><th>Saldo</th></tr></thead><tbody>' .
+            $body . '</tbody></table></body></html>';
+    }
+
+    private function pdfStyles(): string
+    {
+        return ' @page{margin:28px}body{font-family:DejaVu Sans,sans-serif;color:#0f172a;font-size:10px}' .
+            'header{display:flex;align-items:center;gap:14px;padding-bottom:12px;border-bottom:3px solid #1e40af}' .
+            '.logo{width:74px;height:62px;object-fit:contain}header strong{display:block;color:#172554;font-size:15px;letter-spacing:2px}' .
+            'header span{color:#475569;font-size:8px}h1{margin:8px 0 3px;color:#0f172a;font-size:18px}' .
+            'header p,.issued{margin:0;color:#475569;font-size:9px}.amount{margin:22px 0;padding:14px;border:1px solid #bfdbfe;' .
+            'border-radius:6px;background:#eff6ff;color:#1e3a8a;font-size:16px;font-weight:bold;text-align:center}' .
+            'table{width:100%;border-collapse:collapse;margin-top:12px}th,td{padding:7px;border:1px solid #cbd5e1;text-align:left;vertical-align:top}' .
+            'thead th{background:#172554;color:#fff;font-size:8px}tbody tr:nth-child(even){background:#f8fafc}' .
+            '.receipt th{width:29%;background:#f1f5f9;color:#334155}.empty{text-align:center;color:#64748b}' .
+            'footer{margin-top:24px;padding-top:8px;border-top:1px solid #cbd5e1;color:#475569;font-size:8px;text-align:center}' .
+            '.issued{margin-top:10px}';
+    }
+
     private function paymentDataFromPost(): array
     {
-        $amountText = trim((string) ($_POST['amount'] ?? ''));
-        $amountCents = $this->moneyToCents($amountText);
-        $chargeIdText = trim((string) ($_POST['charge_id'] ?? ''));
-        $chargeId = $chargeIdText === '' ? null : filter_var($chargeIdText, FILTER_VALIDATE_INT);
+        $amountText = $this->postString('amount');
+        $amountCents = $amountText === null ? null : $this->moneyToCents($amountText);
+        $chargeIdText = $this->postString('charge_id', '');
+        $chargeId = $chargeIdText === '' ? null : $this->positiveInt($chargeIdText);
         return [
-            'charge_id' => $chargeId === false ? null : $chargeId,
-            'charge_id_valid' => $chargeId !== false,
-            'folio' => mb_strtoupper(trim((string) ($_POST['folio'] ?? ''))),
-            'concept' => trim((string) ($_POST['concept'] ?? '')),
-            'movement_number' => trim((string) ($_POST['movement_number'] ?? '')),
+            'charge_id' => $chargeId,
+            'charge_id_valid' => $chargeIdText !== null && ($chargeIdText === '' || $chargeId !== null),
+            'folio' => $this->postString('folio'),
+            'concept' => $this->postString('concept'),
+            'movement_number' => $this->postString('movement_number'),
             'amount_cents' => $amountCents,
-            'paid_on' => trim((string) ($_POST['paid_on'] ?? '')),
-            'payment_month' => filter_var($_POST['payment_month'] ?? null, FILTER_VALIDATE_INT),
-            'payment_method' => (string) ($_POST['payment_method'] ?? ''),
-            'payment_reference' => trim((string) ($_POST['payment_reference'] ?? '')),
-            'notes' => trim((string) ($_POST['notes'] ?? '')),
+            'paid_on' => $this->postString('paid_on'),
+            'payment_month' => $this->postPositiveInt('payment_month'),
+            'payment_method' => $this->postString('payment_method'),
+            'payment_reference' => $this->postString('payment_reference'),
+            'notes' => $this->postString('notes', ''),
         ];
     }
 
     private function validPaymentData(array $data): bool
     {
-        return $data['charge_id_valid'] &&
+        return is_bool($data['charge_id_valid']) && $data['charge_id_valid'] &&
+            is_string($data['folio']) &&
             preg_match('/\A[A-Z0-9][A-Z0-9._\/-]{2,63}\z/', $data['folio']) === 1 &&
-            $data['concept'] !== '' && mb_strlen($data['concept']) <= 120 &&
-            $data['movement_number'] !== '' && mb_strlen($data['movement_number']) <= 120 &&
+            is_string($data['concept']) && $data['concept'] !== '' && mb_strlen($data['concept']) <= 120 &&
+            is_string($data['movement_number']) && $data['movement_number'] !== '' && mb_strlen($data['movement_number']) <= 120 &&
             is_int($data['amount_cents']) && $data['amount_cents'] > 0 &&
-            $this->validDate($data['paid_on']) &&
+            is_string($data['paid_on']) && $this->validDate($data['paid_on']) &&
             is_int($data['payment_month']) && isset(self::MONTHS[$data['payment_month']]) &&
-            in_array($data['payment_method'], self::METHODS, true) &&
-            $data['payment_reference'] !== '' && mb_strlen($data['payment_reference']) <= 120 &&
-            mb_strlen($data['notes']) <= 500;
+            is_string($data['payment_method']) && in_array($data['payment_method'], self::METHODS, true) &&
+            is_string($data['payment_reference']) && $data['payment_reference'] !== '' &&
+            mb_strlen($data['payment_reference']) <= 120 &&
+            is_string($data['notes']) && mb_strlen($data['notes']) <= 500;
     }
 
     private function validDate(string $date): bool
@@ -876,6 +1382,11 @@ class financeController extends Controller implements ControllerInterface
         $errors = DateTimeImmutable::getLastErrors();
         return $parsed !== false && ($errors === false || ($errors['warning_count'] === 0 && $errors['error_count'] === 0)) &&
             $parsed->format('Y-m-d') === $date;
+    }
+
+    private function paymentDateIsInFuture(string $date): bool
+    {
+        return $date > date('Y-m-d');
     }
 
     private function validPeriod(string $period): bool
@@ -1060,7 +1571,7 @@ class financeController extends Controller implements ControllerInterface
         $update = $pdo->prepare(
             'UPDATE ceptri_financial_accounts SET amount_due = :amount_due WHERE id = :account_id'
         );
-        $update->execute([
+        $this->executeTyped($update, [
             'amount_due' => $this->centsToMoney($amountDueCents),
             'account_id' => $accountId,
         ]);
@@ -1075,19 +1586,28 @@ class financeController extends Controller implements ControllerInterface
     private function storeReceiptUpload(): ?array
     {
         $upload = $_FILES['receipt_pdf'] ?? null;
-        if (!is_array($upload) || (int) ($upload['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+        if ($upload === null) {
             return null;
         }
-        if (($upload['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK ||
-            !isset($upload['tmp_name'], $upload['name'], $upload['size']) ||
+        if (!is_array($upload) ||
+            !is_int($upload['error'] ?? null) ||
+            !is_string($upload['tmp_name'] ?? null) ||
+            !is_string($upload['name'] ?? null) ||
+            !is_int($upload['size'] ?? null)) {
+            $this->fail('Los datos recibidos para el comprobante PDF no son válidos.');
+        }
+        if ($upload['error'] === UPLOAD_ERR_NO_FILE) {
+            return null;
+        }
+        if ($upload['error'] !== UPLOAD_ERR_OK ||
             !is_uploaded_file($upload['tmp_name'])) {
             $this->fail('No se pudo recibir el comprobante PDF; vuelve a seleccionarlo.');
         }
-        $size = (int) $upload['size'];
+        $size = $upload['size'];
         if ($size < 1 || $size > self::MAX_RECEIPT_BYTES) {
             $this->fail('El comprobante PDF debe medir entre 1 byte y 5 MB.');
         }
-        $extension = strtolower(pathinfo((string) $upload['name'], PATHINFO_EXTENSION));
+        $extension = strtolower(pathinfo($upload['name'], PATHINFO_EXTENSION));
         $mime = (new finfo(FILEINFO_MIME_TYPE))->file($upload['tmp_name']);
         $signature = file_get_contents($upload['tmp_name'], false, null, 0, 5);
         if ($extension !== 'pdf' || $mime !== 'application/pdf' || $signature !== '%PDF-') {
@@ -1105,7 +1625,7 @@ class financeController extends Controller implements ControllerInterface
         }
         return [
             'file_key' => $fileKey,
-            'original_name' => mb_substr(basename((string) $upload['name']), 0, 255),
+            'original_name' => mb_substr(basename($upload['name']), 0, 255),
             'file_size' => $size,
         ];
     }
@@ -1159,7 +1679,7 @@ class financeController extends Controller implements ControllerInterface
             $update = $pdo->prepare(
                 'UPDATE ceptri_financial_accounts SET status = :status, updated_by = :updated_by WHERE id = :id'
             );
-            $update->execute(['status' => $nextStatus, 'updated_by' => $userId, 'id' => $accountId]);
+            $this->executeTyped($update, ['status' => $nextStatus, 'updated_by' => $userId, 'id' => $accountId]);
         }
     }
 
@@ -1178,7 +1698,7 @@ class financeController extends Controller implements ControllerInterface
              VALUES
                 (:account_id, :payment_id, :event_type, :old_data, :new_data, :changed_by)'
         );
-        $event->execute([
+        $this->executeTyped($event, [
             'account_id' => $accountId,
             'payment_id' => $paymentId,
             'event_type' => $eventType,
@@ -1191,51 +1711,127 @@ class financeController extends Controller implements ControllerInterface
     private function historyHtml(array $student, array $history, float $totalPaid): string
     {
         $periodNames = [1 => 'Enero-Abril', 2 => 'Mayo-Agosto', 3 => 'Septiembre-Diciembre'];
+        $issuedAt = date('d/m/Y H:i');
+        $logoPath = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'assets' .
+            DIRECTORY_SEPARATOR . 'images' . DIRECTORY_SEPARATOR . 'ceptri-isotipo.jpg';
+        if (!is_file($logoPath)) {
+            throw new RuntimeException('No se encontró el logotipo institucional usado en el inicio de sesión.');
+        }
+        $logoContents = file_get_contents($logoPath);
+        if ($logoContents === false) {
+            throw new RuntimeException('No se pudo leer el logotipo institucional para el historial de pagos.');
+        }
+        $logo = 'data:image/jpeg;base64,' . base64_encode($logoContents);
         $rows = '';
         foreach ($history as $entry) {
             $periodKey = (string) $entry['period_key'];
             $periodNumber = (int) substr($periodKey, -1);
-            $periodLabel = $periodKey . (isset($periodNames[$periodNumber]) ? ' · ' . $periodNames[$periodNumber] : '');
+            $periodName = $periodNames[$periodNumber] ?? 'Periodo académico';
             $concept = (string) ($entry['charge_concept'] ?? $entry['concept'] ?? '—');
-            $rows .= '<tr><td>' . $this->escape($periodLabel) . '</td><td>' .
-                $this->escape(isset(self::MONTHS[(int) ($entry['finance_month'] ?? 0)])
-                    ? self::MONTHS[(int) $entry['finance_month']] . ' · ' . $concept
-                    : $concept) . '</td><td>' .
-                $this->formatPdfMoney($entry['base_amount'] ?? null) . '</td><td>' .
-                $this->formatPdfMoney($entry['discount_amount'] ?? null) . '</td><td>' .
-                $this->formatPdfMoney($entry['charge_amount'] ?? null) . '</td><td>' .
-                $this->escape((string) ($entry['due_on'] ?? '—')) . '</td><td>' .
-                $this->escape((string) ($entry['paid_on'] ?? '—')) . '</td><td>' .
-                $this->escape((string) ($entry['folio'] ?? '—')) . '</td><td>' .
-                $this->escape((string) ($entry['movement_number'] ?? '—')) . '</td><td>' .
-                $this->escape((string) ($entry['payment_reference'] ?? '—')) . '</td><td>' .
-                $this->escape((string) ($entry['payment_method'] ?? '—')) . '</td><td>' .
-                $this->escape((string) ($entry['payment_status'] === 'anulado' ? 'Anulado' : ($entry['payment_status'] === null ? 'Pendiente' : 'Registrado'))) .
-                '</td><td>' . (!empty($entry['receipt_file_key']) ? 'PDF adjunto' : '—') . '</td></tr>';
+            $month = self::MONTHS[(int) ($entry['finance_month'] ?? 0)] ?? null;
+            $paymentStatus = $entry['payment_status'] ?? null;
+            $statusLabel = $paymentStatus === 'anulado'
+                ? 'Anulado'
+                : ($paymentStatus === null ? 'Pendiente' : 'Registrado');
+            $statusClass = $paymentStatus === 'anulado'
+                ? 'badge-cancelled'
+                : ($paymentStatus === null ? 'badge-pending' : 'badge-registered');
+            $rows .= '<tr>' .
+                '<td class="period"><strong>' . $this->escape($periodKey) . '</strong><span>' .
+                $this->escape($periodName) . '</span></td>' .
+                '<td class="concept">' . ($month !== null
+                    ? '<span class="month">' . $this->escape($month) . '</span>'
+                    : '') . $this->escape($concept) . '</td>' .
+                '<td class="amounts"><strong>Base: ' . $this->formatPdfMoney($entry['base_amount'] ?? null) .
+                '</strong><span>Descuento: ' . $this->formatPdfMoney($entry['discount_amount'] ?? null) .
+                '</span><strong>Total del cargo: ' . $this->formatPdfMoney($entry['charge_amount'] ?? null) .
+                '</strong></td>' .
+                '<td class="date">' . $this->formatPdfDate($entry['due_on'] ?? null) . '</td>' .
+                '<td class="payment"><span class="badge ' . $statusClass . '">' . $statusLabel . '</span>' .
+                '<span>Fecha: ' . $this->formatPdfDate($entry['paid_on'] ?? null) . '</span>' .
+                '<strong>Pago: ' . $this->formatPdfMoney($entry['amount'] ?? null) . '</strong></td>' .
+                '<td class="references"><span>Folio: ' . $this->escape((string) ($entry['folio'] ?: '—')) .
+                '</span><span>Movimiento: ' .
+                $this->escape((string) ($entry['movement_number'] ?: '—')) .
+                '</span><span>Referencia: ' .
+                $this->escape((string) ($entry['payment_reference'] ?: '—')) . '</span></td>' .
+                '<td class="method"><span>' .
+                $this->escape((string) ($entry['payment_method'] ?: '—')) .
+                '</span><span>' . (!empty($entry['receipt_file_key']) ? 'Comprobante adjunto' : 'Sin comprobante') .
+                '</span></td></tr>';
         }
         if ($rows === '') {
-            $rows = '<tr><td colspan="13">Sin inscripciones financieras.</td></tr>';
+            $rows = '<tr><td colspan="7" class="empty">Sin inscripciones financieras registradas.</td></tr>';
         }
 
-        return '<!doctype html><html lang="es"><meta charset="utf-8"><style>
-            @page{size:letter landscape;margin:24px}
-            body{font-family:DejaVu Sans,sans-serif;color:#172033;font-size:8px}
-            h1{color:#1e3a8a;font-size:18px;margin-bottom:4px}
-            p{margin:3px 0;color:#475569}
-            .summary{margin:16px 0;padding:10px;background:#eff6ff;border:1px solid #bfdbfe}
-            table{width:100%;border-collapse:collapse;margin-top:14px;table-layout:fixed}
-            th,td{border-bottom:1px solid #cbd5e1;padding:5px 3px;text-align:left;overflow-wrap:anywhere}
-            th{background:#f1f5f9;color:#334155}
-            </style><body><h1>Historial de pagos</h1><p>CEPTRI · Estado financiero por cuatrimestre</p>' .
-            '<p><strong>Alumno:</strong> ' . $this->escape((string) $student['nombre_completo']) .
-            ' · <strong>Matrícula:</strong> ' . $this->escape((string) $student['matricula']) . '</p>' .
-            '<p><strong>Carrera:</strong> ' . $this->escape((string) $student['carrera']) . '</p>' .
-            '<div class="summary"><strong>Total de pagos vigentes registrados:</strong> $' .
-            number_format($totalPaid, 2) . ' · <strong>Fecha de emisión:</strong> ' .
-            date('Y-m-d H:i') . '</div><table><thead><tr><th>Cuatrimestre</th><th>Concepto</th>' .
-            '<th>Monto base</th><th>Descuento / beca</th><th>Monto cobrado real</th><th>Vencimiento</th>' .
-            '<th>Fecha de pago</th><th>Folio / transacción</th><th>Número de movimiento</th>' .
-            '<th>Comprobante / referencia</th><th>Método de pago</th><th>Estatus</th><th>Comprobante</th></tr></thead><tbody>' .
+        return '<!doctype html><html lang="es"><head><meta charset="utf-8"><style>
+            @page{size:letter landscape;margin:28px 30px 42px}
+            body{font-family:"DejaVu Sans",Helvetica,sans-serif;color:#1f2937;font-size:8px;line-height:1.4}
+            .institution{width:100%;border-collapse:collapse;border-bottom:2px solid #1e3a5f;margin-bottom:14px}
+            .institution td{padding:0 0 10px;vertical-align:middle}
+            .institution .brand{width:62%;text-align:left}
+            .institution .document-title{width:38%;text-align:right}
+            .logo{width:58px;height:49px;vertical-align:middle;margin-right:10px}
+            .brand-name{display:inline-block;vertical-align:middle}
+            .brand-name strong{display:block;color:#17365d;font-size:13px;letter-spacing:.7px}
+            .brand-name span{display:block;color:#526174;font-size:7px}
+            .document-title strong{display:block;color:#17365d;font-size:11px;letter-spacing:.5px}
+            .document-title span{display:block;margin-top:3px;color:#526174;font-size:7px}
+            .section-title{margin:13px 0 7px;color:#17365d;font-size:9px;font-weight:bold;text-transform:uppercase;letter-spacing:.5px}
+            .student{width:100%;border-collapse:separate;border-spacing:5px 0;margin:0 -5px 9px}
+            .student td{width:33.33%;padding:8px 9px;border:1px solid #d5dde7;background:#f8fafc;vertical-align:top}
+            .label{display:block;margin-bottom:3px;color:#64748b;font-size:7px;font-weight:bold;text-transform:uppercase}
+            .value{color:#172033;font-size:9px;font-weight:bold;word-wrap:break-word}
+            .summary{width:100%;border-collapse:separate;border-spacing:5px 0;margin:0 -5px 10px}
+            .summary td{width:50%;padding:9px 11px;border:1px solid #cbd5e1;background:#f1f5f9}
+            .summary .total{border-left:3px solid #1d4ed8}
+            .summary .issued{border-left:3px solid #64748b}
+            .summary .amount{display:block;color:#17365d;font-size:14px;font-weight:bold}
+            .summary .date-value{display:block;color:#334155;font-size:10px;font-weight:bold}
+            .summary .label{margin-bottom:4px}
+            .history{width:100%;border-collapse:collapse;table-layout:fixed;margin-top:8px}
+            .history thead{display:table-header-group}
+            .history tr{page-break-inside:avoid}
+            .history th,.history td{padding:6px 5px;border-bottom:1px solid #cbd5e1;text-align:left;vertical-align:top;word-wrap:break-word;overflow-wrap:break-word}
+            .history th{background:#e8edf3;color:#26364b;font-size:7px;font-weight:bold;text-transform:uppercase}
+            .history tbody tr:nth-child(even){background:#f8fafc}
+            .history .period{width:13%}
+            .history .concept{width:19%}
+            .history .amounts{width:17%;text-align:right}
+            .history .date{width:10%;text-align:center}
+            .history .payment{width:15%}
+            .history .references{width:16%}
+            .history .method{width:10%}
+            .history td span,.history td strong{display:block}
+            .history td strong{color:#1e293b;font-size:7px}
+            .history .period span,.history .amounts span,.history .payment span,.history .references span,.history .method span{margin-top:2px;color:#526174;font-size:7px}
+            .history .concept .month{margin:0 0 3px;color:#526174;font-size:7px;font-weight:bold}
+            .badge{display:inline-block!important;width:auto;padding:2px 6px;border:1px solid #cbd5e1;border-radius:8px;font-size:6px!important;font-weight:bold;text-transform:uppercase}
+            .badge-registered{border-color:#86c99b;background:#edf8f0;color:#176b35!important}
+            .badge-pending{border-color:#e5c773;background:#fff8e6;color:#805b00!important}
+            .badge-cancelled{border-color:#e4a4aa;background:#fff0f1;color:#9f2532!important}
+            .empty{text-align:center;color:#64748b;padding:16px!important}
+            </style></head><body>' .
+            '<table class="institution"><tr><td class="brand"><img class="logo" src="' . $logo .
+            '" alt="CEPTRI"><span class="brand-name"><strong>TRIJAEM · CEPTRI</strong>' .
+            '<span>Instituto de Justicia Administrativa · Centro de Formación y Profesionalización</span></span></td>' .
+            '<td class="document-title"><strong>HISTORIAL DE PAGOS</strong>' .
+            '<span>ESTADO FINANCIERO POR CUATRIMESTRE</span></td></tr></table>' .
+            '<div class="section-title">Ficha del alumno</div>' .
+            '<table class="student"><tr><td><span class="label">Alumno</span><span class="value">' .
+            $this->escape((string) $student['nombre_completo']) .
+            '</span></td><td><span class="label">Matrícula</span><span class="value">' .
+            $this->escape((string) $student['matricula']) .
+            '</span></td><td><span class="label">Carrera</span><span class="value">' .
+            $this->escape((string) $student['carrera']) . '</span></td></tr></table>' .
+            '<table class="summary"><tr><td class="total"><span class="label">Total de pagos vigentes registrados</span>' .
+            '<span class="amount">$' . number_format($totalPaid, 2) .
+            '</span></td><td class="issued"><span class="label">Fecha de emisión</span><span class="date-value">' .
+            $this->escape($issuedAt) . '</span></td></tr></table>' .
+            '<div class="section-title">Detalle financiero por cuatrimestre</div>' .
+            '<table class="history"><thead><tr><th>Cuatrimestre</th><th>Mes / concepto</th>' .
+            '<th>Cargo: base, descuento y total</th><th>Vencimiento</th><th>Pago registrado</th>' .
+            '<th>Folio / movimiento / referencia</th><th>Método / comprobante</th></tr></thead><tbody>' .
             $rows . '</tbody></table></body></html>';
     }
 
@@ -1244,9 +1840,111 @@ class financeController extends Controller implements ControllerInterface
         return $amount === null ? '—' : '$' . number_format((float) $amount, 2);
     }
 
+    private function formatPdfDate(mixed $date): string
+    {
+        if (!is_string($date) || $date === '') {
+            return '—';
+        }
+        $parsed = DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+        return $parsed === false ? $this->escape($date) : $parsed->format('d/m/Y');
+    }
+
     private function escape(string $value): string
     {
         return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    private function postString(string $name, ?string $default = null): ?string
+    {
+        if (!array_key_exists($name, $_POST)) {
+            return $default;
+        }
+        $value = $_POST[$name];
+        return is_string($value) ? trim($value) : null;
+    }
+
+    private function postPositiveInt(string $name): ?int
+    {
+        return $this->positiveInt($_POST[$name] ?? null);
+    }
+
+    private function queryString(string $name, string $default): string
+    {
+        if (!array_key_exists($name, $_GET)) {
+            return $default;
+        }
+        if (!is_string($_GET[$name])) {
+            $this->invalidQueryParameter($name);
+        }
+        return trim($_GET[$name]);
+    }
+
+    private function queryPositiveInt(string $name): ?int
+    {
+        if (!array_key_exists($name, $_GET)) {
+            return null;
+        }
+        $value = $this->positiveInt($_GET[$name]);
+        if ($value === null) {
+            $this->invalidQueryParameter($name);
+        }
+        return $value;
+    }
+
+    private function positiveInt(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return $value > 0 ? $value : null;
+        }
+        if (!is_string($value) || preg_match('/\A[1-9][0-9]*\z/', $value) !== 1) {
+            return null;
+        }
+        $validated = filter_var(
+            $value,
+            FILTER_VALIDATE_INT,
+            ['options' => ['min_range' => 1]]
+        );
+        return $validated === false ? null : $validated;
+    }
+
+    private function invalidQueryParameter(string $name): never
+    {
+        http_response_code(400);
+        exit('El parámetro de consulta "' . $this->escape($name) . '" no es válido.');
+    }
+
+    private function executeTyped(PDOStatement $statement, array $parameters): bool
+    {
+        foreach ($parameters as $name => $value) {
+            $type = match (true) {
+                $value === null => PDO::PARAM_NULL,
+                is_int($value) => PDO::PARAM_INT,
+                is_bool($value) => PDO::PARAM_BOOL,
+                default => PDO::PARAM_STR,
+            };
+            $placeholder = is_int($name) ? $name + 1 : ':' . ltrim((string) $name, ':');
+            $statement->bindValue($placeholder, $value, $type);
+        }
+        return $statement->execute();
+    }
+
+    private function isDuplicateKey(PDOException $exception): bool
+    {
+        return isset($exception->errorInfo[1]) && (int) $exception->errorInfo[1] === 1062;
+    }
+
+    private function handleFinancePersistenceFailure(
+        PDOException $exception,
+        string $userMessage,
+        ?int $accountId
+    ): void {
+        error_log(sprintf(
+            'SISCOL finance persistence failure (account_id=%s, SQLSTATE=%s): %s',
+            $accountId === null ? 'none' : (string) $accountId,
+            (string) $exception->getCode(),
+            $exception->getMessage()
+        ));
+        $this->fail($userMessage, $accountId);
     }
 
     private function requirePostAndCsrf(): void

@@ -95,6 +95,14 @@ Desde la raíz del repositorio:
 
    Esta migración es idempotente y solo se ejecuta en `APP_ENV=development` con `DB_NAME=ceptri_dev`. La validación del tiempo límite se realiza en el servidor; una nueva autenticación reemplaza el identificador activo y las otras sesiones se redirigen a la pantalla de aviso. El token CSRF permanece válido durante la sesión y se invalida al cerrar sesión o al expirar por 20 minutos de inactividad.
 
+   Para habilitar la recuperación de contraseña por Gmail, configura en `backend/.env` `APP_URL` con la URL pública exacta del sistema (HTTPS en producción), activa `MAIL_SMTP_ENABLED=true`, y define `MAIL_USERNAME` con la cuenta Gmail y `MAIL_PASSWORD` con una contraseña de aplicación de Google. No uses la contraseña normal de Gmail ni la guardes en Git. La configuración recomendada es `MAIL_HOST=smtp.gmail.com`, `MAIL_PORT=587` y `MAIL_SECURITY=tls`. Después crea la tabla de tokens de recuperación:
+
+   ```bash
+   php backend/bin/migrate-password-resets.php
+   ```
+
+   Los enlaces expiran en 30 minutos, solo se almacenan como hash, tienen un solo uso y se limitan a una solicitud por cuenta cada 60 segundos. Tras cambiar la contraseña se invalidan las sesiones activas de esa cuenta.
+
 9. Crea las tablas para el portal del alumno, calificaciones, asistencia, horarios y actas:
 
    ```bash
@@ -102,6 +110,14 @@ Desde la raíz del repositorio:
    ```
 
    Esta migración requiere `APP_ENV=development` y `DB_NAME=ceptri_dev`. Para instalar los permisos nuevos de revisión de actas y perfil del alumno, vuelve a ejecutar `php backend/bin/install-rbac.php --schema-only`; este comando agrega permisos a los roles existentes sin eliminar sus asignaciones.
+
+   Para reforzar la integridad entre asignaciones académicas y entre cargos, pagos y eventos financieros, primero realiza el respaldo y ejecuta:
+
+   ```bash
+   php backend/bin/migrate-relational-integrity.php
+   ```
+
+   La migración es idempotente y está limitada a `APP_ENV=development` con `DB_NAME=ceptri_dev`. Impide registrar calificaciones o asistencias de alumnos no asignados a la materia y evita que pagos o eventos se relacionen con cargos o cuentas distintas.
 
 10. Cuando estés listo para crear la cuenta administradora inicial, ejecuta el instalador interactivo desde la raíz. Pedirá usuario, correo, nombre y contraseña; la contraseña se escribe oculta y solo se almacena como hash:
 

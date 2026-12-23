@@ -114,6 +114,7 @@ final class CeptriAccess
             'academic' => self::can($user, 'academic.assign'),
             'records' => self::can($user, 'records.review'),
             'finance' => self::can($user, 'finance.view'),
+            'financeReports' => self::can($user, 'finance.reports.export'),
             'teacher' => self::can($user, 'teacher.grades.manage') || self::can($user, 'teacher.attendance.manage'),
             'portal' => self::can($user, 'student.portal.view'),
             'acts' => self::can($user, 'academic.acts.review'),
@@ -140,21 +141,52 @@ final class CeptriAccess
         return $user;
     }
 
-    public static function activateSession(int $userId): void
+    public static function activateSession(int $userId): bool
     {
         $sessionHash = hash('sha256', session_id());
         $now = time();
-        $statement = Db::connect(true)->prepare(
-            'INSERT INTO ceptri_user_sessions (user_id, session_hash, last_activity)
-             VALUES (:user_id, :session_hash, :last_activity)
-             ON DUPLICATE KEY UPDATE session_hash = VALUES(session_hash), last_activity = VALUES(last_activity)'
-        );
-        $statement->execute([
-            'user_id' => $userId,
-            'session_hash' => $sessionHash,
-            'last_activity' => $now,
-        ]);
-        $_SESSION['ceptri_last_activity'] = $now;
+        $pdo = Db::connect(true);
+        $pdo->beginTransaction();
+        try {
+            $userLock = $pdo->prepare('SELECT id FROM bee_users WHERE id = :user_id FOR UPDATE');
+            $userLock->execute(['user_id' => $userId]);
+            if ($userLock->fetchColumn() === false) {
+                throw new RuntimeException('No se encontró la cuenta que intenta iniciar sesión.');
+            }
+
+            $activeSessionQuery = $pdo->prepare(
+                'SELECT session_hash, last_activity
+                 FROM ceptri_user_sessions
+                 WHERE user_id = :user_id
+                 FOR UPDATE'
+            );
+            $activeSessionQuery->execute(['user_id' => $userId]);
+            $activeSession = $activeSessionQuery->fetch(PDO::FETCH_ASSOC);
+            if ($activeSession &&
+                $now - (int) $activeSession['last_activity'] < self::SESSION_IDLE_TIMEOUT) {
+                $pdo->commit();
+                return false;
+            }
+
+            $saveSession = $pdo->prepare(
+                'INSERT INTO ceptri_user_sessions (user_id, session_hash, last_activity)
+                 VALUES (:user_id, :session_hash, :last_activity)
+                 ON DUPLICATE KEY UPDATE session_hash = VALUES(session_hash), last_activity = VALUES(last_activity)'
+            );
+            $saveSession->execute([
+                'user_id' => $userId,
+                'session_hash' => $sessionHash,
+                'last_activity' => $now,
+            ]);
+            $pdo->commit();
+            $_SESSION['ceptri_last_activity'] = $now;
+            return true;
+        } catch (Throwable $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $exception;
+        }
     }
 
     public static function terminateCurrentSession(bool $revokeActiveRecord): void
